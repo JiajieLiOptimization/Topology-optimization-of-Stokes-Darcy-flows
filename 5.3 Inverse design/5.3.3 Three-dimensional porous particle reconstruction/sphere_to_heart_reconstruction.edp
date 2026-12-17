@@ -1,0 +1,407 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.3.3: Three-dimensional porous-shape reconstruction
+// Purpose: Reconstruct a heart-shaped inclusion from three velocity observations.
+
+load "gmsh"
+load "iovtk"
+load "distance"
+include "getARGV.idp"
+
+// ================================================================
+// Boundary labels and mesh parameters
+// ================================================================
+int inflow=44, outflow=22, wall=33;
+string meshInverse=getARGV("-mesh","mesh/inverse_mesh.mesh");
+string meshObservation=getARGV("-obsmesh","mesh/observation_mesh.mesh");
+string outputDir=getARGV("-out",".");
+string restartVtk=getARGV("-restartvtk","");
+int startIter=getARGV("-startIter",0);
+mesh3 ThObs=readmesh3(meshObservation);
+mesh3 Th=ThObs; // same formulations first solve the observation problem
+real[int][int] restartData;
+mesh3 ThRestart=ThObs;
+if(restartVtk!="") ThRestart=vtkload3(restartVtk,fields=restartData);
+
+// ================================================================
+// FE spaces: MINI velocities; P1 pressure and level set
+// ================================================================
+fespace Vh(Th,[P1b,P1b,P1b]);
+fespace Qh(Th,P1);
+fespace Lh(Th,P1);
+fespace Vobs(ThObs,[P1b,P1b,P1b]);
+Vobs [obsFine11,obsFine12,obsFine13];
+Vobs [obsFine21,obsFine22,obsFine23];
+Vobs [obsFine31,obsFine32,obsFine33];
+Vh [u1,u2,u3],[v1,v2,v3],[y1,y2,y3],[Q1,Q2,Q3];
+Vh [obs11,obs12,obs13],[obs21,obs22,obs23],[obs31,obs32,obs33];
+Vh [obs1,obs2,obs3];
+Vh [uSave1,uSave2,uSave3];
+Qh p,q,r,s;
+Lh phi,phiOld,phiNew,phiReinit,phiExact,phiFixed,psi,GR,GRsum,w;
+
+// ================================================================
+// Physical and numerical parameters (dimensionless)
+// ================================================================
+real mu=1.0, kp=getARGV("-K",1.e-3), alphaBJS=1.0;
+real etaErsatz=1.e-3, phaseScale=1.-etaErsatz, zetaNormal=1.e-8;
+real eps=getARGV("-eps",0.10); // SAME on both meshes
+real ellSens=getARGV("-ell",0.06);
+real gammaPer=getARGV("-gammaPer",5.e-6); // diffuse-perimeter weight
+real pressurePenalty=1.e-10;
+int stateInit=0,adjointInit=0;
+real loadY=0.,loadZ=0.;
+real loadBias=getARGV("-bias",.60);
+func uBase=16.*y*(1.-y)*z*(1.-z);
+func u01=uBase*(1.+loadY*(2.*y-1.)+loadZ*(2.*z-1.));
+int nLoads=3;
+real adjointWeight=1./nLoads;
+
+// ================================================================
+// Optimization parameters: fixed kappa and RD diffusion, no taper
+// ================================================================
+int nIter=getARGV("-niter",500);
+real dtOpt=getARGV("-dt",0.02), kappa=getARGV("-kappa",1.0);
+real tauRD=getARGV("-tau",1.e-5);
+real maxReactionMove=0.10*eps;
+int reinitEvery=getARGV("-reinit",40);
+int reinitUntil=getARGV("-reinitUntil",40);
+real distMax=sqrt(11.0);
+real tolJ=getARGV("-tol",1.e-6);
+int stableRequired=5, minIter=100;
+assert(nIter>=startIter && startIter>=0 && eps>0. && ellSens>0. && gammaPer>=0.);
+assert(dtOpt>0. && kappa>0. && tauRD>=0. && reinitEvery>=0 && reinitUntil>=0);
+// No volume constraint for j=2: lambda=rho=0, no multiplier update.
+
+// ================================================================
+// Initial and exact level sets: positive inside porous material
+// ================================================================
+real c0x=getARGV("-c0x",.60),c0y=.53,c0z=.50;
+real r0=getARGV("-r0",.216);
+real chx=getARGV("-chx",.93),chy=.53,chz=.50;
+real ah=getARGV("-ah",.348),bh=getARGV("-bh",.285),dh=getARGV("-dh",.300);
+real lobeFullness=getARGV("-lobeFullness",2.0);
+func phi0=r0-sqrt((x-c0x)^2+(y-c0y)^2+(z-c0z)^2);
+// A volumetric algebraic heart. Its pointed end faces +x, equivalent to
+// rotating a downward-pointing upright heart 90 degrees counterclockwise
+// in the x-z image plane. The y coordinate gives rounded 3D thickness.
+func hx=(x-chx)/ah;
+func hy=(y-chy)/dh;
+func hz=(z-chz)/bh;
+// Real cube-root form has the same zero set as the cubic polynomial but
+// avoids its artificial triple-zero gradient along the heart midsection.
+func heartF=hx^2+2.25*hy^2+hz^2-1.
+    +hx*(lobeFullness*hz^2+0.1125*hy^2)^(1./3.);
+// Positive inside the porous target; distance() converts this algebraic
+// function to a signed-distance representation before every state solve.
+func phiTruth=-heartF;
+real phiBoundary=getARGV("-phiBoundary",-.10); // fluid phase on all outer faces
+
+// ================================================================
+// Macros: geometry evaluated at quadrature, elementwise P1 gradient
+// ================================================================
+macro strain(a,b,c,d,e,f) (dx(a)*dx(d)+dy(b)*dy(e)+dz(c)*dz(f)+0.5*(dy(a)+dx(b))*(dy(d)+dx(e))+0.5*(dz(a)+dx(c))*(dz(d)+dx(f))+0.5*(dz(b)+dy(c))*(dz(e)+dy(f))) //
+macro Div(a,b,c) (dx(a)+dy(b)+dz(c)) //
+macro Dot(a,b,c,d,e,f) (a*d+b*e+c*f) //
+macro gradDot(a,b) (dx(a)*dx(b)+dy(a)*dy(b)+dz(a)*dz(b)) //
+macro Heps() ((phi < -eps)?0.:((phi > eps)?1.:0.5*(1.+phi/eps+sin(pi*phi/eps)/pi))) //
+macro Hf() (etaErsatz+phaseScale*(1.-Heps)) //
+macro Hp() (etaErsatz+phaseScale*Heps) //
+macro deltaEps() ((abs(phi)<=eps)?(1.+cos(pi*phi/eps))/(2.*eps):0.) //
+macro deltaPrime() ((abs(phi)<=eps)?-pi*sin(pi*phi/eps)/(2.*eps*eps):0.) //
+macro sqrtnabla() sqrt(gradDot(phi,phi)+zetaNormal^2) //
+macro N1() (dx(phi)/sqrtnabla) //
+macro N2() (dy(phi)/sqrtnabla) //
+macro N3() (dz(phi)/sqrtnabla) //
+macro Normal(a,b,c) (a*N1+b*N2+c*N3) //
+macro ProjDot(a,b,c,d,e,f) ((a-Normal(a,b,c)*N1)*(d-Normal(d,e,f)*N1)+(b-Normal(a,b,c)*N2)*(e-Normal(d,e,f)*N2)+(c-Normal(a,b,c)*N3)*(f-Normal(d,e,f)*N3)) //
+// The Galerkin mixed operator is symmetric, so this also defines the
+// transpose discrete adjoint. The tiny pressure term fixes the pressure gauge.
+macro Operator(a,b,c,pp,d,e,f,qq) (2.*mu*Hf*strain(a,b,c,d,e,f)+Hp*mu/kp*Dot(a,b,c,d,e,f)-pp*Div(d,e,f)-qq*Div(a,b,c)+pressurePenalty*pp*qq+alphaBJS*mu/sqrt(kp)*deltaEps*sqrtnabla*ProjDot(a,b,c,d,e,f)) //
+macro un() Normal(u1,u2,u3) //
+macro yn() Normal(y1,y2,y3) //
+macro ut1() (u1-un*N1) //
+macro ut2() (u2-un*N2) //
+macro ut3() (u3-un*N3) //
+macro yt1() (y1-yn*N1) //
+macro yt2() (y2-yn*N2) //
+macro yt3() (y3-yn*N3) //
+macro nDotUt() Normal(ut1,ut2,ut3) //
+macro nDotYt() Normal(yt1,yt2,yt3) //
+macro utDotyt() Dot(ut1,ut2,ut3,yt1,yt2,yt3) //
+// The perimeter term is divided by nLoads in each Riesz solve and therefore
+// enters the summed design sensitivity exactly once.
+macro G() (phaseScale*(2.*mu*strain(u1,u2,u3,y1,y2,y3)-mu/kp*Dot(u1,u2,u3,y1,y2,y3))*deltaEps-alphaBJS*mu/sqrt(kp)*utDotyt*deltaPrime*sqrtnabla+(gammaPer/nLoads)*deltaPrime*sqrtnabla) //
+macro HB(n,ut,yt) (alphaBJS*mu/sqrt(kp)*deltaEps*(un*(yt-nDotYt*n)+nDotYt*ut+yn*(ut-nDotUt*n)+nDotUt*yt-utDotyt*n)+(gammaPer/nLoads)*deltaEps*n) //
+// ================================================================
+// Variational formulations, same order as the 2D reference
+// ================================================================
+problem StateStokesDarcy([u1,u2,u3,p],[v1,v2,v3,q],solver=UMFPACK,init=stateInit) =
+ int3d(Th,qforder=5)(Operator(u1,u2,u3,p,v1,v2,v3,q))
+ +on(inflow,outflow,u1=u01,u2=0,u3=0)+on(wall,u1=0,u2=0,u3=0);
+problem Adjoint([y1,y2,y3,r],[Q1,Q2,Q3,s],solver=UMFPACK,init=adjointInit) =
+ int3d(Th,qforder=5)(Operator(y1,y2,y3,r,Q1,Q2,Q3,s))
+ -int3d(Th,qforder=5)(adjointWeight*((u1-obs1)*Q1+(u2-obs2)*Q2+(u3-obs3)*Q3))
+ +on(inflow,outflow,wall,y1=0,y2=0,y3=0);
+problem LevelSetRD(phiNew,psi,solver=CG,eps=1.e-12) =
+ int3d(Th)(phiNew*psi+dtOpt*kappa*tauRD*gradDot(phiNew,psi))
+ -int3d(Th)(phiOld*psi)+int3d(Th)(dtOpt*kappa*GR*psi)
+ +on(inflow,outflow,wall,phiNew=phiBoundary);
+problem SensitivityRiesz(GR,w,solver=CG,eps=1.e-12) =
+ int3d(Th)(GR*w+ellSens^2*gradDot(GR,w))
+ -int3d(Th,qforder=5)(G*w+HB(N1,ut1,yt1)*dx(w)+HB(N2,ut2,yt2)*dy(w)+HB(N3,ut3,yt3)*dz(w));
+
+// ================================================================
+// Manuscript field output and full-MINI oblique-plane sampling
+// ================================================================
+// Compact volume fields used for interface extraction and optional inspection.
+// Velocity values here are P1 vertex samples; solver integrals retain MINI bubbles.
+macro WriteFields(stem) {
+ Lh ex1=u1,ex2=u2,ex3=u3;
+ Lh exSpeed=sqrt(u1^2+u2^2+u3^2);
+ int[int] orders=[1,1,1];
+ savevtk(outputDir+"/"+stem+".vtk",Th,phi,[ex1,ex2,ex3],exSpeed,
+   dataname="phi velocity speed",order=orders,bin=false);
+ ofstream dat(outputDir+"/"+stem+".dat"); dat.precision(16);
+ dat<<"TITLE=\"3D sphere-to-heart inverse reconstruction\"\n"
+ <<"VARIABLES=\"x\" \"y\" \"z\" \"phi\" \"u1\" \"u2\" \"u3\" \"speed\"\n"
+ <<"ZONE N="<<Th.nv<<", E="<<Th.nt<<", DATAPACKING=POINT, ZONETYPE=FETETRAHEDRON\n";
+ for(int iv=0;iv<Th.nv;iv++) {
+   real xx=Th(iv).x, yy=Th(iv).y, zz=Th(iv).z;
+   dat<<xx<<" "<<yy<<" "<<zz<<" "<<phi(xx,yy,zz)
+   <<" "<<ex1(xx,yy,zz)<<" "<<ex2(xx,yy,zz)<<" "<<ex3(xx,yy,zz)<<" "<<exSpeed(xx,yy,zz)<<"\n";
+ }
+ for(int it=0;it<Th.nt;it++) dat<<Th[it][0]+1<<" "<<Th[it][1]+1<<" "<<Th[it][2]+1<<" "<<Th[it][3]+1<<"\n";
+} //
+
+// Mid-plane through both particle centres.
+// Direct FE evaluation retains the MINI bubble contribution to velocity.
+macro WriteSlice(stem) {
+ int sliceNx=121, sliceNy=41;
+ ofstream cut(outputDir+"/Slice_"+stem+".dat"); cut.precision(16);
+ cut<<"# x y z phi u1 u2 u3 speed\n";
+ cut<<"# nx "<<sliceNx<<" ny "<<sliceNy<<" plane z=0.5\n";
+ for(int jj=0;jj<sliceNy;jj++) {
+   real yy=jj*1.0/(sliceNy-1), zz=0.5;
+   for(int ii=0;ii<sliceNx;ii++) {
+     real xx=ii*3.0/(sliceNx-1);
+     real uu1=u1(xx,yy,zz), uu2=u2(xx,yy,zz), uu3=u3(xx,yy,zz);
+     cut<<xx<<" "<<yy<<" "<<zz<<" "<<phi(xx,yy,zz)<<" "
+        <<uu1<<" "<<uu2<<" "<<uu3<<" "<<sqrt(uu1^2+uu2^2+uu3^2)<<"\n";
+   }
+ }
+ ofstream stack(outputDir+"/Slice3D_"+stem+".dat"); stack.precision(16);
+ stack<<"# x y z phi u1 u2 u3 speed\n";
+ stack<<"# nx "<<sliceNx<<" ny "<<sliceNy<<" nz 3 planes z=0.25,0.5,0.75\n";
+ for(int kk=0;kk<3;kk++) {
+   real zz=(kk+1.)/4.;
+   for(int jj=0;jj<sliceNy;jj++) {
+     real yy=jj*1.0/(sliceNy-1);
+     for(int ii=0;ii<sliceNx;ii++) {
+       real xx=ii*3.0/(sliceNx-1);
+       real uu1=u1(xx,yy,zz), uu2=u2(xx,yy,zz), uu3=u3(xx,yy,zz);
+       stack<<xx<<" "<<yy<<" "<<zz<<" "<<phi(xx,yy,zz)<<" "
+            <<uu1<<" "<<uu2<<" "<<uu3<<" "<<sqrt(uu1^2+uu2^2+uu3^2)<<"\n";
+     }
+   }
+ }
+} //
+
+
+// ================================================================
+// Observation generation on an independent finer mesh
+// ================================================================
+real startTime=clock();
+phi=phiTruth;
+phiReinit=0.;
+   distance(Th,phi,phiReinit[],distmax=distMax);
+phi=phiReinit;
+stateInit=0; loadY=0.; loadZ=0.; StateStokesDarcy;
+[obsFine11,obsFine12,obsFine13]=[u1,u2,u3];
+stateInit=1; loadY=loadBias; loadZ=0.; StateStokesDarcy;
+[obsFine21,obsFine22,obsFine23]=[u1,u2,u3];
+loadY=0.; loadZ=loadBias; StateStokesDarcy;
+[obsFine31,obsFine32,obsFine33]=[u1,u2,u3];
+// The reference field exported for visualization is the symmetric loading.
+loadY=0.; loadZ=0.;
+[u1,u2,u3]=[obsFine11,obsFine12,obsFine13];
+WriteFields("Reference")
+WriteSlice("Reference")
+real obsTime=clock()-startTime;
+int obsVertices=Th.nv,obsTetrahedra=Th.nt;
+
+// ================================================================
+// Initial geometry initialization on inverse mesh
+// ================================================================
+Th=readmesh3(meshInverse);
+stateInit=0; adjointInit=0;
+[obs11,obs12,obs13]=[obsFine11,obsFine12,obsFine13];
+[obs21,obs22,obs23]=[obsFine21,obsFine22,obsFine23];
+[obs31,obs32,obs33]=[obsFine31,obsFine32,obsFine33];
+phi=phiTruth;
+phiReinit=0.;
+   distance(Th,phi,phiReinit[],distmax=distMax);
+phiExact=phiReinit; phi=phiExact;
+// phi0 is already the exact signed distance to the initial sphere.
+// Sample it directly at P1 nodes; a second numerical distance transform
+// would distort this known geometry on the locally refined tetrahedra.
+phiFixed=phi0;
+if(restartVtk!="") {
+ assert(restartData.n>=1 && restartData[0].n==Th.nv && ThRestart.nv==Th.nv);
+ real restartNodeDifference=0.;
+ for(int iv=0;iv<Th.nv;iv++)
+  restartNodeDifference=max(restartNodeDifference,
+   abs(ThRestart(iv).x-Th(iv).x)+abs(ThRestart(iv).y-Th(iv).y)+abs(ThRestart(iv).z-Th(iv).z));
+ assert(restartNodeDifference<2.e-5);
+ phi[]=restartData[0];
+}
+else phi=phiFixed;
+assert(phiBoundary<0.);
+real obsNorm2=int3d(Th,qforder=5)(obs11^2+obs12^2+obs13^2
+ +obs21^2+obs22^2+obs23^2+obs31^2+obs32^2+obs33^2);
+assert(obsNorm2>1.e-20);
+real boundaryArea=int2d(Th,inflow)(1.)+int2d(Th,outflow)(1.)+int2d(Th,wall)(1.);
+assert(abs(int3d(Th)(1.)-3.)<1.e-8 && abs(boundaryArea-14.)<1.e-8);
+assert(abs(int2d(Th,inflow)(1.)-1.)<1.e-8 && abs(int2d(Th,outflow)(1.)-1.)<1.e-8);
+real trueVolume=int3d(Th,qforder=5)(phiExact>0.);
+real initialShapeError=-1.,finalShapeError=-1.;
+{
+ ofstream info(outputDir+"/RunInfo.txt"); info.precision(16);
+ info<<"model = 3D three-load full noiseless velocity sphere-to-heart inverse problem\n"
+ <<"domain = (0,3)x(0,1)x(0,1)\ndesign_domain = full computational domain\n"
+ <<"initial_center = "<<c0x<<" "<<c0y<<" "<<c0z
+ <<"\ninitial_radius = "<<r0<<"\nheart_center = "<<chx<<" "<<chy<<" "<<chz
+ <<"\nheart_scales = "<<ah<<" "<<bh<<" "<<dh
+ <<"\nheart_profile = x-z; tip toward +x; 90-degree counterclockwise rotation from downward tip"
+ <<"\nheart_lobe_fullness = "<<lobeFullness
+ <<"\nporous_sign = positive\n"
+ <<"mesh_inverse = "<<meshInverse
+ <<"\nmesh_observation = "<<meshObservation
+ <<"\ninflow = 44\noutflow = 22\nwall = 33\nmu = "<<mu<<"\nK = "<<kp
+ <<"\nalphaBJS = "<<alphaBJS<<"\neta = "<<etaErsatz
+ <<"\nzeta = "<<zetaNormal<<"\neps_both_meshes = "<<eps<<"\nell = "<<ellSens
+ <<"\ngammaPer = "<<gammaPer<<"\ndt = "<<dtOpt<<"\nkappa = "<<kappa
+ <<"\ntauRD = "<<tauRD<<"\nnIter = "<<nIter<<"\nreinitEvery = "<<reinitEvery
+ <<"\nreinitialization_last_update = "<<reinitUntil
+ <<"\nstart_iteration = "<<startIter<<"\nrestart_vtk = "<<restartVtk
+ <<"\ntolJ = "<<tolJ<<"\nminIter = "<<minIter<<"\nstableRequired = "<<stableRequired
+ <<"\nload_cases = symmetric, y-biased, z-biased; bias_amplitude = "<<loadBias
+ <<"\nmisfit = arithmetic mean of the three unnormalized L2 velocity misfits"
+ <<"\nstate_discretization = Galerkin_MINI\nvolume_constraint = none\n"
+ <<"linear_solver = UMFPACK; factorization reused only among loads at fixed phi\n"
+ <<"quadrature_order = 5\npressure_penalty = "<<pressurePenalty
+ <<"\nobservation_transfer = MINI interpolation at inverse FE dofs\n"
+ <<"volume_fields = P1 vertex samples; manuscript slice = full MINI evaluation\n"
+ <<"slice_plane = z=0.5; slice_grid = 121x41\n"
+ <<"level_set_boundary = "<<phiBoundary<<" on inflow, outflow, and walls\n"
+ <<"timing = FreeFEM clock seconds\n";
+}
+ofstream hist(outputDir+"/History.txt"); hist.precision(16);
+ofstream obj(outputDir+"/ObjTotal.txt"); obj.precision(16);
+hist<<"iteration Jtotal Jmisfit interface_area Jregularization relative_objective_change velocity_relative_error porous_volume_diffuse previous_filtered_sensitivity_norm previous_update_scale reinitialized elapsed_seconds shape_symmetric_difference_relative"<<endl;
+obj<<"iteration Jtotal"<<endl;
+
+// ================================================================
+// Optimization loop: Algorithm 1, j=2 (no augmented volume branch)
+// ================================================================
+real Jprev=0.,Jcur=0.,Jmisfit=0.,Jregularization=0.,area=0.,relJ=1.;
+real sensitivityNorm=0.,updateScale=0.,velocityError=0.,porousVolume=0.;
+int stableCount=0,finalIter=0,wasReinitialized=0;
+string stopReason="maximum_updates";
+for(int iter=startIter;iter<=nIter;iter++)
+{
+ real porousBoundaryArea=int2d(Th,inflow)(phi>0.)
+  +int2d(Th,outflow)(phi>0.)+int2d(Th,wall)(phi>0.);
+ assert(porousBoundaryArea<1.e-10);
+ // 1. Solve all CURRENT states before objective, convergence and snapshots.
+ real errorSum=0.;
+ stateInit=0; adjointInit=0;
+ loadY=0.; loadZ=0.; [obs1,obs2,obs3]=[obs11,obs12,obs13]; StateStokesDarcy;
+ stateInit=1;
+ errorSum+=int3d(Th,qforder=5)((u1-obs1)^2+(u2-obs2)^2+(u3-obs3)^2);
+ [uSave1,uSave2,uSave3]=[u1,u2,u3];
+ loadY=loadBias; loadZ=0.; [obs1,obs2,obs3]=[obs21,obs22,obs23]; StateStokesDarcy;
+ errorSum+=int3d(Th,qforder=5)((u1-obs1)^2+(u2-obs2)^2+(u3-obs3)^2);
+ loadY=0.; loadZ=loadBias; [obs1,obs2,obs3]=[obs31,obs32,obs33]; StateStokesDarcy;
+ errorSum+=int3d(Th,qforder=5)((u1-obs1)^2+(u2-obs2)^2+(u3-obs3)^2);
+ Jmisfit=0.5*errorSum/nLoads;
+ area=int3d(Th,qforder=5)(deltaEps*sqrtnabla);
+ Jregularization=gammaPer*area;
+ Jcur=Jmisfit+Jregularization;
+ assert(Jcur==Jcur && Jcur>=0. && Jcur<1.e20);
+ relJ=(iter==startIter)?1.:abs(Jcur-Jprev)/max(abs(Jprev),1.e-30);
+ velocityError=sqrt(errorSum/obsNorm2);
+ porousVolume=int3d(Th,qforder=5)(Heps);
+ finalShapeError=int3d(Th,qforder=5)(abs((phi>0.)-(phiTruth>0.)))/trueVolume;
+ if(iter==startIter) initialShapeError=finalShapeError;
+ hist<<iter<<" "<<Jcur<<" "<<Jmisfit<<" "<<area<<" "<<Jregularization<<" "<<relJ<<" "<<velocityError<<" "<<porousVolume<<" "<<sensitivityNorm<<" "<<updateScale<<" "<<wasReinitialized<<" "<<clock()-startTime<<" "<<finalShapeError<<endl;
+ obj<<iter<<" "<<Jcur<<endl;
+ hist.flush; obj.flush; // histories remain readable during the run
+ cout<<"ITER "<<iter<<" Jtotal="<<Jcur<<" Jmisfit="<<Jmisfit<<" Jreg="<<Jregularization<<" relU="<<velocityError<<" shape="<<finalShapeError<<endl;
+ // All displayed velocities use the first, symmetric loading.
+ [u1,u2,u3]=[uSave1,uSave2,uSave3]; loadY=0.; loadZ=0.;
+ if(iter==0) { WriteFields("Initial") WriteSlice("Initial") }
+ if(iter>=100 && iter%20==0) {
+   string suffix=""+iter;
+   if(iter<10) suffix="000"+suffix;
+   else if(iter<100) suffix="00"+suffix;
+   else if(iter<1000) suffix="0"+suffix;
+   WriteFields("Iteration_"+suffix)
+   WriteSlice("Iteration_"+suffix)
+ }
+ finalIter=iter;
+ // 2. Stopping safeguards only: do not ignore a satisfied stopping test.
+ if(iter>=minIter && relJ<tolJ) stableCount++; else stableCount=0;
+ if(stableCount>=stableRequired) {stopReason="relative_total_objective";break;}
+ if(iter==nIter) break;
+ // 3. Galerkin adjoints; 4. sum the three Riesz representatives.
+ GRsum=0.;
+ loadY=0.; loadZ=0.; [obs1,obs2,obs3]=[obs11,obs12,obs13]; StateStokesDarcy; adjointInit=0; Adjoint; SensitivityRiesz; GRsum[]=GRsum[]+GR[];
+ loadY=loadBias; loadZ=0.; [obs1,obs2,obs3]=[obs21,obs22,obs23]; StateStokesDarcy; adjointInit=1; Adjoint; SensitivityRiesz; GRsum[]=GRsum[]+GR[];
+ loadY=0.; loadZ=loadBias; [obs1,obs2,obs3]=[obs31,obs32,obs33]; StateStokesDarcy; Adjoint; SensitivityRiesz; GRsum[]=GRsum[]+GR[];
+ GR=GRsum;
+ sensitivityNorm=sqrt(int3d(Th)(GR^2+ellSens^2*gradDot(GR,GR)));
+ // Same displacement cap idea as the reference, no cosine taper.
+ // Full-domain sensitivity; no interior design mask.
+ real normInf=max(abs(GR[].min),abs(GR[].max));
+ updateScale=min(1.,maxReactionMove/max(dtOpt*kappa*normInf,1.e-30));
+ GR[]=updateScale*GR[];
+ // 5. Reaction-diffusion update on the whole channel.
+ phiOld=phi;
+ LevelSetRD;
+ phi=phiNew;
+ // 6. Reinitialize every Nre completed updates; verify exterior remains fluid.
+ wasReinitialized=0;
+ // Reinitialization prepares the NEXT optimization step.  It is therefore
+ // skipped after the last requested update, avoiding an unoptimized terminal
+ // displacement of the zero surface.
+ if(reinitEvery>0 && (iter+1)%reinitEvery==0 && (iter+1)<=reinitUntil && (iter+1)<nIter) {
+   assert(phi[].min<0. && phi[].max>0.);
+   phiReinit=0.;
+   distance(Th,phi,phiReinit[],distmax=distMax);
+   phi=phiReinit;
+   wasReinitialized=1;
+ }
+ Jprev=Jcur;
+}
+
+// ================================================================
+// Final output: current state is already solved for the final geometry
+// ================================================================
+stateInit=0; loadY=0.; loadZ=0.; [obs1,obs2,obs3]=[obs11,obs12,obs13]; StateStokesDarcy;
+WriteFields("Final")
+WriteSlice("Final")
+{
+ ofstream summary(outputDir+"/Summary.csv"); summary.precision(16);
+ summary<<"metric,value\niterations,"<<finalIter<<"\nJtotal,"<<Jcur<<"\nJmisfit,"<<Jmisfit
+ <<"\nJregularization,"<<Jregularization<<"\nvelocity_relative_error,"<<velocityError
+ <<"\nshape_error_initial,"<<initialShapeError<<"\nshape_error_final,"<<finalShapeError
+ <<"\nporous_volume_diffuse,"<<porousVolume<<"\nporous_volume_sharp,"<<int3d(Th,qforder=5)(phi>0.)
+ <<"\ntarget_volume_sharp,"<<trueVolume<<"\ninverse_vertices,"<<Th.nv<<"\ninverse_tetrahedra,"<<Th.nt
+ <<"\nstate_dofs,"<<Vh.ndof+Qh.ndof<<"\nobservation_vertices,"<<obsVertices<<"\nobservation_tetrahedra,"<<obsTetrahedra
+ <<"\nobservation_seconds,"<<obsTime<<"\noptimization_seconds,"<<clock()-startTime-obsTime
+ <<"\nstop_reason,"<<stopReason<<endl;
+}
+cout<<"DONE "<<stopReason<<" after "<<finalIter<<" updates."<<endl;
+
+
+

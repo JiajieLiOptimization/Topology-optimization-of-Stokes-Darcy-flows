@@ -1,0 +1,656 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.3.1: Riverbed sediment profile reconstruction
+// Purpose: Recover the fluid-porous interface from synthetic velocity observations.
+
+load "lapack"
+load "iovtk"
+load "distance"
+include "getARGV.idp"
+
+// ================================================================
+// Basic parameters
+// ================================================================
+string captionName = "function";
+bool showPlots = getARGV("-plot",0) != 0;
+
+real mu       = 0.1;
+real kp       = 1.0e-4;
+real alphaBJS = 5.0;
+
+real epsilon = 0.01;
+
+real tauRD = 0.1; // Riverbed reconstruction parameter.
+real kappa = 0.5;//1.0;
+real dtOpt = 0.0005;
+
+int  Nmax   = getARGV("-iter",300);
+int  reinitEvery = getARGV("-reinit",20);
+real distMax = 2.0;
+
+real eta  = 1.0e-8;
+real zeta = 1.0e-8;
+real etaG = 9.0e-4;
+real etaPhase = 1.0e-3;
+real gammaPer = 1.0e-3;
+real Jper = 0.0;
+
+// ================================================================
+// Boundary labels
+// ================================================================
+int inflow  = 44;
+int outflow = 22;
+int wall    = 33;
+int bottom  = 34;
+int upper   = 35;
+int useBedPrior = 1; // 0: original natural phase BC; 1: bottom porous/top fluid.
+int phaseBottom = useBedPrior*bottom;
+int phaseUpper = useBedPrior*upper;
+
+// ================================================================
+// Macros
+// ================================================================
+macro bilin(a1,a2,b1,b2) ( dx(a1)*dx(b1) + dy(a1)*dy(b1)
+                         + dx(a2)*dx(b2) + dy(a2)*dy(b2) ) //
+
+macro strain(a1,a2,b1,b2) ( dx(a1)*dx(b1)
+                          + 0.5*(dy(a1)+dx(a2))*(dy(b1)+dx(b2))
+                          + dy(a2)*dy(b2) ) //
+
+macro div(a1,a2) ( dx(a1) + dy(a2) ) //
+
+macro tang0(a1,a2) ( -a1*N20 + a2*N10 ) //
+
+macro tang(a1,a2) ( -a1*N2 + a2*N1 ) //
+
+// Evaluate geometry and its variation at quadrature points.
+macro HF(f) (etaPhase+(1.-etaPhase)*((f < -epsilon)?1.:((f > epsilon)?0.:0.5*(1.-f/epsilon-sin(pi*f/epsilon)/pi)))) //
+macro HP(f) (1.+etaPhase-HF(f)) //
+macro DE(f) ((abs(f)<epsilon)?(0.5/epsilon)*(1.+cos(pi*f/epsilon)):0.) //
+macro DD(f) ((abs(f)<epsilon)?-pi/(2.*epsilon^2)*sin(pi*f/epsilon):0.) //
+macro GG(f) (sqrt(dx(f)^2+dy(f)^2+eta^2)) //
+macro NX(f) (dx(f)/GG(f)) //
+macro NY(f) (dy(f)/GG(f)) //
+macro ND(f,a,b) (NX(f)*a+NY(f)*b) //
+macro PX(f,a,b) (a-NX(f)*ND(f,a,b)) //
+macro PY(f,a,b) (b-NY(f)*ND(f,a,b)) //
+macro DNX(f,h) ((dx(h)-NX(f)*(NX(f)*dx(h)+NY(f)*dy(h)))/GG(f)) //
+macro DNY(f,h) ((dy(h)-NY(f)*(NX(f)*dx(h)+NY(f)*dy(h)))/GG(f)) //
+macro DPX(f,h,a,b) (-DNX(f,h)*ND(f,a,b)-NX(f)*(DNX(f,h)*a+DNY(f,h)*b)) //
+macro DPY(f,h,a,b) (-DNY(f,h)*ND(f,a,b)-NY(f)*(DNX(f,h)*a+DNY(f,h)*b)) //
+macro BJS(f,a,b,c,d) (PX(f,a,b)*PX(f,c,d)+PY(f,a,b)*PY(f,c,d)) //
+macro DPER(f,h) (DD(f)*h*GG(f)+DE(f)*(NX(f)*dx(h)+NY(f)*dy(h))) //
+macro DBJS(f,h,a,b,c,d) ((DPX(f,h,a,b)*PX(f,c,d)+DPY(f,h,a,b)*PY(f,c,d)+PX(f,a,b)*DPX(f,h,c,d)+PY(f,a,b)*DPY(f,h,c,d))*DE(f)*GG(f)+BJS(f,a,b,c,d)*DPER(f,h)) //
+macro DERIV(f,h,a,b,c,d) ((1.-etaPhase)*DE(f)*h*(2.*mu*strain(a,b,c,d)-(mu/kp)*(a*c+b*d))-(alphaBJS*mu/sqrt(kp))*DBJS(f,h,a,b,c,d)+gammaPer*DPER(f,h)) //
+
+// ================================================================
+// Geometry, same as the Stokes inverse problem
+// ================================================================
+real m   = 0.6;
+real mm  = 1.5;
+real mmm = 0.5;
+int n0   = getARGV("-n0",10);
+
+border top(t=mmm/2.+1,-mmm/2.)  { x=t;        y= m/2.;    label=upper;   }
+border down(t=-mmm/2.,mmm/2.+1) { x=t;        y=-m/2.;    label=bottom;  }
+border left(t=m,0)              { x=-mmm/2.;  y=-m/2.+t;  label=inflow;  }
+border right(t=0,m)             { x= mmm/2.+1;y=-m/2.+t;  label=outflow; }
+
+// ================================================================
+// True geometry and initial guess
+// ================================================================
+//
+// Domain:
+// x in [-0.25, 1.25]
+// y in [-0.30, 0.30]
+//
+// Level set:
+// phi = yb(x) - y
+//
+// phi < 0 means upper region, Hf = 1, Stokes region
+// phi > 0 means lower region, Hp = 1, Darcy region
+// ================================================================
+
+real yBase = -0.175;
+real A1    =  0.060;
+real A2    =  0.015;
+real Lw    =  0.80;
+real xw    =  0.10;
+real xcW   =  0.50;
+real sigW  =  0.42;
+
+func envW =
+    exp(-((x-xcW)/sigW)^4);
+
+func ybTrue =
+      yBase
+    + A1*sin(2.0*pi*(x-xw)/Lw)*envW
+    + A2*sin(4.0*pi*(x-xw)/Lw + pi/5.0)*envW;
+
+func ybInit =
+      yBase;
+
+func phi00 = ybTrue - y;
+func phi01 = ybInit - y;
+// ================================================================
+// 1. Synthetic observation data from Stokes-Darcy model
+// ================================================================
+mesh Th0 = buildmesh(left(10*n0)+down(10*n0*mm)+right(10*n0)+top(10*n0*mm));
+
+fespace Vh0(Th0,P1b);
+fespace Qh0(Th0,P1);
+fespace Wh0(Th0,P1);
+
+Vh0 ud1, ud2, v01, v02;
+Qh0 p0, q0;
+Wh0 phiTrueReinit;
+Wh0 phiTrue, Htrue, Ptrue, deltaTrue, deltaPrimeTrue;
+Wh0 nablaTrue, sqrtNablaTrue, N10, N20;
+Wh0 vmag0;
+
+phiTrue = phi00;
+distance(Th0, phiTrue, phiTrueReinit[], distmax=distMax);
+phiTrue = phiTrueReinit;
+
+nablaTrue     = dx(phiTrue)^2 + dy(phiTrue)^2;
+sqrtNablaTrue = sqrt(nablaTrue + eta^2);
+N10           = dx(phiTrue)/sqrtNablaTrue;
+N20           = dy(phiTrue)/sqrtNablaTrue;
+
+Htrue = ((phiTrue < -epsilon))*1.0
+      + ((phiTrue >  epsilon))*0.0
+      + ((abs(phiTrue) <= epsilon))
+        *0.5*(1.0 - phiTrue/epsilon - sin(pi*phiTrue/epsilon)/pi);
+
+Htrue = etaPhase + (1.0-etaPhase)*Htrue;
+Ptrue = 1.0 + etaPhase - Htrue;
+
+deltaTrue = ((abs(phiTrue) < epsilon))*(0.5/epsilon)*(1.0 + cos(pi*phiTrue/epsilon))
+          + ((abs(phiTrue) >= epsilon))*0.0;
+
+deltaPrimeTrue = ((abs(phiTrue) < epsilon))*(-pi/(2.0*epsilon*epsilon))*sin(pi*phiTrue/epsilon)
+               + ((abs(phiTrue) >= epsilon))*0.0;
+
+solve StateTrue([ud1,ud2,p0],[v01,v02,q0]) =
+      int2d(Th0,qforder=5)( HF(phiTrue) * 2.0*mu * strain(ud1,ud2,v01,v02) )
+    + int2d(Th0,qforder=5)( HP(phiTrue) * (mu/kp) * (ud1*v01 + ud2*v02) )
+    - int2d(Th0,qforder=5)( p0*div(v01,v02) + q0*div(ud1,ud2) )
+    + int2d(Th0,qforder=5)( zeta*p0*q0 )
+    + int2d(Th0,qforder=5)( DE(phiTrue) * GG(phiTrue) * (alphaBJS*mu/sqrt(kp))
+                  * BJS(phiTrue,ud1,ud2,v01,v02) )
+    + on(wall,bottom,upper,    ud1=0, ud2=0)
+    + on(inflow,  ud1=1.5*(1.0-(y/(m/2.))^2), ud2=0)
+    + on(outflow, ud1=1.5*(1.0-(y/(m/2.))^2), ud2=0);
+
+real meanp0 = int2d(Th0)(p0)/int2d(Th0)(1.0);
+p0 = p0 - meanp0;
+
+vmag0 = sqrt(ud1^2 + ud2^2);
+if (showPlots) plot(Htrue, fill=1, value=1, cmm="True geometry");
+savevtk("TrueObs.vtk", Th0, phiTrue, Htrue, ud1, ud2, p0,
+        dataname="phiTrue Htrue ud1 ud2 p0");
+
+{
+    ofstream ff("ObsData.dat");
+
+    ff << "Variables=X,Y,ud1,ud2,umag,p0,phiTrue,Htrue,Ptrue" << endl;
+    ff << "Zone  N=" << Th0.nv << ",  E=" << Th0.nt
+       << ",  F=FEPOINT,  ET=TRIANGLE" << endl;
+
+    for (int i = 0; i < Th0.nv; i++)
+    {
+        real xx = Th0(i).x;
+        real yy = Th0(i).y;
+
+        ff << xx << "  " << yy << "  "
+           << ud1(xx,yy) << "  "
+           << ud2(xx,yy) << "  "
+           << vmag0(xx,yy) << "  "
+           << p0(xx,yy) << "  "
+           << phiTrue(xx,yy) << "  "
+           << Htrue(xx,yy) << "  "
+           << Ptrue(xx,yy) << endl;
+    }
+
+    for (int i = 0; i < Th0.nt; i++)
+    {
+        ff << Th0[i][0]+1 << "  "
+           << Th0[i][1]+1 << "  "
+           << Th0[i][2]+1 << endl;
+    }
+}
+
+// ================================================================
+// 2. Reconstruction mesh
+// ================================================================
+mesh Th = buildmesh(left(8*n0)+down(8*n0*mm)+right(8*n0)+top(8*n0*mm));
+
+// ================================================================
+// FE spaces
+// ================================================================
+fespace Vh(Th,P1b);
+fespace Qh(Th,P1);
+fespace Wh(Th,P1);
+
+Vh u1, u2, v1, v2;
+Vh y1, y2;
+Qh p, q, py;
+
+Wh phi, phiOld, phiNew, phiReinit, phiBest, psi;
+Wh Hf, HfNew, Hp, deltae, deltap;
+Wh nabla, sqrtnabla, N1, N2;
+Wh phinorm, vmag, ymag;
+Wh G0, Gs, z;
+Wh un, yn, ut1, ut2, yt1, yt2, utDotyt;
+Wh nDotUt, nDotYt, P2u1, P2u2, P2y1, P2y2;
+Wh Hbjs1, Hbjs2;
+
+// ================================================================
+// Initial level set
+// ================================================================
+// Twelve candidate disks are defined; ten intersect the computational domain.
+// The sign is
+// chosen so that phi>0 and Hf is near zero inside the disks, whereas phi<0 and
+// Hf is near one outside.  The initially separated disks may grow and merge into
+// a connected lower porous layer, producing a genuine topology change.
+real seedRadius = 0.070;
+real seedY = -0.170;
+
+func phiC1  = sqrt((x+0.59)^2 + (y-seedY)^2) - seedRadius;
+func phiC2  = sqrt((x+0.43)^2 + (y-seedY)^2) - seedRadius;
+func phiC3  = sqrt((x+0.27)^2 + (y-seedY)^2) - seedRadius;
+func phiC4  = sqrt((x+0.11)^2 + (y-seedY)^2) - seedRadius;
+func phiC5  = sqrt((x-0.05)^2 + (y-seedY)^2) - seedRadius;
+func phiC6  = sqrt((x-0.21)^2 + (y-seedY)^2) - seedRadius;
+func phiC7  = sqrt((x-0.37)^2 + (y-seedY)^2) - seedRadius;
+func phiC8  = sqrt((x-0.53)^2 + (y-seedY)^2) - seedRadius;
+func phiC9  = sqrt((x-0.69)^2 + (y-seedY)^2) - seedRadius;
+func phiC10 = sqrt((x-0.85)^2 + (y-seedY)^2) - seedRadius;
+func phiC11 = sqrt((x-1.01)^2 + (y-seedY)^2) - seedRadius;
+func phiC12 = sqrt((x-1.17)^2 + (y-seedY)^2) - seedRadius;
+
+func phiDisks = min(min(min(phiC1,phiC2),min(phiC3,phiC4)),
+                    min(min(min(phiC5,phiC6),min(phiC7,phiC8)),
+                        min(min(phiC9,phiC10),min(phiC11,phiC12))));
+func phiInit = -phiDisks;
+
+phi = phiInit;
+
+// Fast-marching initialization gives the signed distance to the complete
+// multi-component zero level set while preserving its sign convention.
+if ((phi[].min < 0.0) && (phi[].max > 0.0))
+{
+    distance(Th, phi, phiReinit[], distmax=distMax);
+    phi = phiReinit;
+}
+
+phiBest = phi;
+
+// ================================================================
+// Variables for history best
+// ================================================================
+real Jbest = 1.0e30;
+int  iterBest = 0;
+
+// ================================================================
+// Optimization variables
+// ================================================================
+real Jold    = 0.0;
+real Jnew    = 0.0;
+real Jtrack  = 0.0;
+real Jtotal  = 0.0;
+
+// ================================================================
+// Open output files for objective components
+// ================================================================
+{
+    ofstream objTotal("objective_total.txt");
+}
+{
+    ofstream objData("objective_data_misfit.txt");
+}
+{
+    ofstream objPerimeter("objective_perimeter.txt");
+}
+{
+    ofstream history("objective_history.csv");
+    history << "iteration,total_objective,data_misfit,perimeter_term" << endl;
+}
+
+// ================================================================
+// Variational formulations
+// ================================================================
+problem State([u1,u2,p],[v1,v2,q]) =
+      int2d(Th,qforder=5)( HF(phiOld) * 2.0*mu * strain(u1,u2,v1,v2) )
+    + int2d(Th,qforder=5)( HP(phiOld) * (mu/kp) * (u1*v1 + u2*v2) )
+    - int2d(Th,qforder=5)( p*div(v1,v2) + q*div(u1,u2) )
+    + int2d(Th,qforder=5)( zeta*p*q )
+    + int2d(Th,qforder=5)( DE(phiOld) * GG(phiOld) * (alphaBJS*mu/sqrt(kp))
+                 * BJS(phiOld,u1,u2,v1,v2) )
+    + on(wall,bottom,upper,    u1=0, u2=0)
+    + on(inflow,  u1=1.5*(1.0-(y/(m/2.))^2), u2=0)
+    + on(outflow, u1=1.5*(1.0-(y/(m/2.))^2), u2=0);
+
+problem Adjoint([y1,y2,py],[v1,v2,q]) =
+      int2d(Th,qforder=5)( HF(phiOld) * 2.0*mu * strain(y1,y2,v1,v2) )
+    + int2d(Th,qforder=5)( HP(phiOld) * (mu/kp) * (y1*v1 + y2*v2) )
+    - int2d(Th,qforder=5)( py*div(v1,v2) + q*div(y1,y2) )
+    + int2d(Th,qforder=5)( zeta*py*q )
+    + int2d(Th,qforder=5)( DE(phiOld) * GG(phiOld) * (alphaBJS*mu/sqrt(kp))
+                 * BJS(phiOld,y1,y2,v1,v2) )
+    - int2d(Th,qforder=5)( (u1 - ud1)*v1 + (u2 - ud2)*v2 )
+    + on(wall,bottom,upper,    y1=0, y2=0)
+    + on(inflow,  y1=0, y2=0)
+    + on(outflow, y1=0, y2=0);
+
+problem SmoothSens(Gs,z) =
+      int2d(Th)( etaG*(dx(Gs)*dx(z) + dy(Gs)*dy(z)) + Gs*z )
+    - int2d(Th,qforder=5)( DERIV(phiOld,z,u1,u2,y1,y2) );
+
+problem LevelSetRD(phiNew,psi) =
+      int2d(Th)( phiNew*psi )
+    + int2d(Th)( dtOpt*kappa*tauRD
+                 *(dx(phiNew)*dx(psi) + dy(phiNew)*dy(psi)) )
+    - int2d(Th)( (phiOld - dtOpt*kappa*Gs)*psi )
+    // Riverbed prior: bottom porous, top fluid; changes phase boundary conditions.
+    + on(phaseBottom, phiNew=0.05)
+    + on(phaseUpper, phiNew=-0.05);
+
+// ================================================================
+// Optimization loop
+// ================================================================
+for (int n = 1; n <= Nmax; n++)
+{
+    cout << "==========================================" << endl;
+    cout << "Iteration " << n << endl;
+
+    // ------------------------------------------------------------
+    // Step 1. Build phase functions
+    // ------------------------------------------------------------
+    phiOld = phi;
+
+    nabla     = dx(phiOld)^2 + dy(phiOld)^2;
+    sqrtnabla = sqrt(nabla + eta^2);
+    phinorm   = sqrtnabla;
+
+    N1 = dx(phiOld)/sqrtnabla;
+    N2 = dy(phiOld)/sqrtnabla;
+
+    Hf = ((phiOld < -epsilon))*1.0
+       + ((phiOld >  epsilon))*0.0
+       + ((abs(phiOld) <= epsilon))
+         *0.5*(1.0 - phiOld/epsilon - sin(pi*phiOld/epsilon)/pi);
+
+    Hf = etaPhase + (1.0-etaPhase)*Hf;
+    Hp = 1.0 + etaPhase - Hf;
+
+    deltae = ((abs(phiOld) < epsilon))*(0.5/epsilon)*(1.0 + cos(pi*phiOld/epsilon))
+           + ((abs(phiOld) >= epsilon))*0.0;
+
+    deltap = ((abs(phiOld) < epsilon))*(-pi/(2.0*epsilon*epsilon))*sin(pi*phiOld/epsilon)
+           + ((abs(phiOld) >= epsilon))*0.0;
+
+    // ------------------------------------------------------------
+    // Step 2. State problem
+    // ------------------------------------------------------------
+    State;
+
+    real meanp = int2d(Th)(p)/int2d(Th)(1.0);
+    p = p - meanp;
+
+    vmag = sqrt(u1^2 + u2^2);
+
+    // ------------------------------------------------------------
+    // Step 3. Adjoint problem
+    // ------------------------------------------------------------
+    Adjoint;
+
+    real meanpy = int2d(Th)(py)/int2d(Th)(1.0);
+    py = py - meanpy;
+
+    ymag = sqrt(y1^2 + y2^2);
+
+    // ------------------------------------------------------------
+    // Step 4. Objective functional
+    // ------------------------------------------------------------
+    Jtrack  = 0.5*int2d(Th,qforder=5)( (u1 - ud1)^2 + (u2 - ud2)^2 );
+    Jper     = gammaPer*int2d(Th,qforder=5)(DE(phiOld)*GG(phiOld));
+    Jtotal   = Jtrack + Jper;
+    Jnew     = Jtotal;
+
+    // Save objective components to separate files
+    {
+        ofstream objTotal("objective_total.txt", append);
+        objTotal << Jtotal << endl;
+    }
+    {
+        ofstream objData("objective_data_misfit.txt", append);
+        objData << Jtrack << endl;
+    }
+    {
+        ofstream objPerimeter("objective_perimeter.txt", append);
+        objPerimeter << Jper << endl;
+    }
+    {
+        ofstream history("objective_history.csv", append);
+        history << n << "," << Jtotal << "," << Jtrack << "," << Jper << endl;
+    }
+
+    cout << "Jtrack   = " << Jtrack << endl;
+    cout << "Jper     = " << Jper << endl;
+    cout << "Jtotal   = " << Jtotal << endl;
+
+    // ------------------------------------------------------------
+    // Update history best (before level set update)
+    // ------------------------------------------------------------
+    if (Jtotal < Jbest)
+    {
+        Jbest    = Jtotal;
+        phiBest  = phiOld;
+        iterBest = n;
+        cout << "New best solution found at iteration " << n << endl;
+    }
+
+    // ------------------------------------------------------------
+    // Step 5. Stop after evaluating the prescribed number of designs.
+    // ------------------------------------------------------------
+    if (n == Nmax) break;
+
+
+    // ------------------------------------------------------------
+    // Step 6. Sensitivity
+    // ------------------------------------------------------------
+    // Sensitivity is assembled in SmoothSens from DERIV at quadrature points.
+    SmoothSens;
+
+    // ------------------------------------------------------------
+    // Step 7. Level set update
+    // ------------------------------------------------------------
+    LevelSetRD;
+
+    phi = phiNew;
+
+    // Every reinitEvery steps, replace phi by the signed distance to its current zero
+    // level set.  This is exactly the fast-marching reinitialization used in
+    // the paper; discrete interpolation can slightly move the interface.
+    if ((n % reinitEvery) == 0)
+    {
+        if ((phi[].min < 0.0) && (phi[].max > 0.0))
+        {
+            distance(Th, phi, phiReinit[], distmax=distMax);
+            phi = phiReinit;
+
+            real eikonalError = int2d(Th)(
+                abs(sqrt(dx(phi)^2 + dy(phi)^2) - 1.0))
+                /int2d(Th)(1.0);
+            cout << "Fast-marching reinitialization: mean eikonal error = "
+                 << eikonalError << endl;
+        }
+        else
+            cout << "Warning: reinitialization skipped because the zero "
+                 << "level set is empty." << endl;
+    }
+
+    // ------------------------------------------------------------
+    // Step 8. Save iteration data
+    // ------------------------------------------------------------
+    if (n == 1 || n % 10 == 0)
+    {
+        string vname = "Result" + n + ".vtk";
+        savevtk(vname, Th, phiOld, Hf, Hp, u1, u2, vmag, p, y1, y2, ymag, py,
+                dataname="phi Hf Hp u1 u2 umag p y1 y2 ymag py");
+
+        string fname = "Iter" + n + ".dat";
+        ofstream ff(fname);
+
+        ff << "Variables=X,Y,u1,u2,umag,p,y1,y2,ymag,py,phi,Hf,Hp,Gs" << endl;
+        ff << "Zone  N=" << Th.nv << ",  E=" << Th.nt
+           << ",  F=FEPOINT,  ET=TRIANGLE" << endl;
+
+        for (int i = 0; i < Th.nv; i++)
+        {
+            real xx = Th(i).x;
+            real yy = Th(i).y;
+
+            ff << xx << "  " << yy << "  "
+               << u1(xx,yy) << "  "
+               << u2(xx,yy) << "  "
+               << vmag(xx,yy) << "  "
+               << p(xx,yy) << "  "
+               << y1(xx,yy) << "  "
+               << y2(xx,yy) << "  "
+               << ymag(xx,yy) << "  "
+               << py(xx,yy) << "  "
+               << phiOld(xx,yy) << "  "
+               << Hf(xx,yy) << "  "
+               << Hp(xx,yy) << "  "
+               << Gs(xx,yy) << endl;
+        }
+
+        for (int i = 0; i < Th.nt; i++)
+        {
+            ff << Th[i][0]+1 << "  "
+               << Th[i][1]+1 << "  "
+               << Th[i][2]+1 << endl;
+        }
+
+        cout << "Iteration " << n << " data saved." << endl;
+    }
+
+    Jold = Jtotal;
+
+    string cap = "Iter=" + n + ", J=" + Jnew;
+    if (showPlots) plot(Hf, fill=1, value=1, cmm=cap, wait=0);
+}
+
+// ================================================================
+// 3. Final output with best level set
+// ================================================================
+// Use best solution found during optimization
+phi = phiBest;
+phiOld = phi;
+
+// Recompute phase functions for the best solution
+nabla     = dx(phi)^2 + dy(phi)^2;
+sqrtnabla = sqrt(nabla + eta^2);
+phinorm   = sqrtnabla;
+
+N1 = dx(phi)/sqrtnabla;
+N2 = dy(phi)/sqrtnabla;
+
+Hf = ((phi < -epsilon))*1.0
+   + ((phi >  epsilon))*0.0
+   + ((abs(phi) <= epsilon))
+     *0.5*(1.0 - phi/epsilon - sin(pi*phi/epsilon)/pi);
+
+Hf = etaPhase + (1.0-etaPhase)*Hf;
+Hp = 1.0 + etaPhase - Hf;
+
+deltae = ((abs(phi) < epsilon))*(0.5/epsilon)*(1.0 + cos(pi*phi/epsilon))
+       + ((abs(phi) >= epsilon))*0.0;
+
+deltap = ((abs(phi) < epsilon))*(-pi/(2.0*epsilon*epsilon))*sin(pi*phi/epsilon)
+       + ((abs(phi) >= epsilon))*0.0;
+
+// Recompute state for the best solution
+State;
+
+real meanpFinal = int2d(Th)(p)/int2d(Th)(1.0);
+p = p - meanpFinal;
+
+vmag = sqrt(u1^2 + u2^2);
+
+// Recompute adjoint for the best solution
+Adjoint;
+
+real meanpyFinal = int2d(Th)(py)/int2d(Th)(1.0);
+py = py - meanpyFinal;
+
+ymag = sqrt(y1^2 + y2^2);
+
+Jtrack  = 0.5*int2d(Th,qforder=5)( (u1 - ud1)^2 + (u2 - ud2)^2 );
+Jper     = gammaPer*int2d(Th,qforder=5)(DE(phiOld)*GG(phiOld));
+Jtotal   = Jtrack + Jper;
+Jnew     = Jtotal;
+
+cout << "==========================================" << endl;
+cout << "Final result (best solution)" << endl;
+cout << "Best iteration: " << iterBest << endl;
+cout << "Jtrack = " << Jtrack << endl;
+cout << "Jper = " << Jper << endl;
+cout << "Jtotal = " << Jtotal << endl;
+cout << "==========================================" << endl;
+
+savevtk("FinalResult.vtk", Th, phi, Hf, Hp, u1, u2, vmag, p, y1, y2, ymag, py,
+        dataname="phi Hf Hp u1 u2 umag p y1 y2 ymag py");
+
+{
+    ofstream ff("FinalResult.dat");
+
+    ff << "Variables=X,Y,u1,u2,umag,p,y1,y2,ymag,py,phi,Hf,Hp" << endl;
+    ff << "Zone  N=" << Th.nv << ",  E=" << Th.nt
+       << ",  F=FEPOINT,  ET=TRIANGLE" << endl;
+
+    for (int i = 0; i < Th.nv; i++)
+    {
+        real xx = Th(i).x;
+        real yy = Th(i).y;
+
+        ff << xx << "  " << yy << "  "
+           << u1(xx,yy) << "  "
+           << u2(xx,yy) << "  "
+           << vmag(xx,yy) << "  "
+           << p(xx,yy) << "  "
+           << y1(xx,yy) << "  "
+           << y2(xx,yy) << "  "
+           << ymag(xx,yy) << "  "
+           << py(xx,yy) << "  "
+           << phi(xx,yy) << "  "
+           << Hf(xx,yy) << "  "
+           << Hp(xx,yy) << endl;
+    }
+
+    for (int i = 0; i < Th.nt; i++)
+    {
+        ff << Th[i][0]+1 << "  "
+           << Th[i][1]+1 << "  "
+           << Th[i][2]+1 << endl;
+    }
+}
+
+{
+    ofstream summary("run_summary.txt");
+    summary.precision(15);
+    summary << "evaluated_designs " << Nmax << endl
+            << "selected_iteration " << iterBest << endl
+            << "total_objective " << Jtotal << endl
+            << "data_misfit " << Jtrack << endl
+            << "perimeter_term " << Jper << endl
+            << "observation_vertices " << Th0.nv << endl
+            << "observation_triangles " << Th0.nt << endl
+            << "reconstruction_vertices " << Th.nv << endl
+            << "reconstruction_triangles " << Th.nt << endl;
+}
+
+if (showPlots)
+    plot(Hf, fill=1, value=1, cmm="Selected Hf", wait=1,
+         ps=captionName+"Hf.eps");

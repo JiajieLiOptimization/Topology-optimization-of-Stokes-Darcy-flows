@@ -1,0 +1,1534 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.3.2: Membrane-defect reconstruction
+// Purpose: Recover two through-defects from local velocity observations.
+
+load "lapack"
+load "iovtk"
+load "distance"
+load "ffrandom"
+include "getARGV.idp"
+
+verbosity = 0;
+cout.precision(12);
+
+// -----------------------------------------------------------------------
+// Reproducible command-line controls
+// -----------------------------------------------------------------------
+
+int nx       = getARGV("-nx",180);
+int ny       = getARGV("-ny",60);
+int nxTruth  = getARGV("-nxTruth",270);
+int nyTruth  = getARGV("-nyTruth",90);
+int maxUpdates = getARGV("-maxUpdates",600);
+int nIter = maxUpdates+1; // include the evaluated initial design
+int writeVTK = getARGV("-writeVTK",0);
+int saveEvery = getARGV("-saveEvery",50);
+int plotEvery = getARGV("-plotEvery",0);
+int debugMetrics = getARGV("-debugMetrics",1);
+int reinitEvery = getARGV("-reinitEvery",1);
+int finalReinit = getARGV("-finalReinit",0);
+int normalizeData = getARGV("-normalizeData",1);
+int fullObservation = getARGV("-fullObservation",0);
+int fullDesign = getARGV("-fullDesign",1);
+int sideBands = getARGV("-sideBands",1);
+int includeTopBottom = getARGV("-includeTopBottom",0);
+// The diffuse BJS operator is retained in every state/adjoint solve. Its
+// complete interface derivative is included by default and can be disabled
+// only for an explicit diagnostic comparison.
+int differentiateBJS = getARGV("-differentiateBJS",1);
+int qOrder=getARGV("-qOrder",5);
+int taylorCheck=getARGV("-taylorCheck",0);
+int seed = getARGV("-seed",20260902);
+int useLineSearch = getARGV("-useLineSearch",0);
+int maxBacktrack = getARGV("-maxBacktrack",12);
+// The discrepancy principle is retained only as an optional diagnostic.
+// Production runs use the manuscript fixed-merit criterion below.
+int useDiscrepancy = getARGV("-useDiscrepancy",0);
+int useMeritStopping = getARGV("-useMeritStopping",0);
+int minIter = getARGV("-minIter",20);
+string caseName = getARGV("-caseName","sideband_P0");
+// Optional numerical continuation from a nodal checkpoint. Empty by default.
+string restartPhi = getARGV("-restartPhi","");
+
+real gammaPer   = getARGV("-gammaPer",5.0e-4);
+real eps        = getARGV("-eps",4.0e-2);
+real mu         = getARGV("-mu",1.0e-1);
+real kp         = getARGV("-kp",1.0e-4);
+real alphaBJS   = getARGV("-alphaBJS",0.5);
+real pressureGauge = getARGV("-pressureGauge",1.0e-10);
+real etaErsatz  = getARGV("-etaErsatz",1.0e-3);
+real zetaNormal = getARGV("-zetaNormal",1.0e-8);
+real noiseLevel = getARGV("-noiseLevel",0.00);
+// Second, flux-compatible loading.  Its zero-mean antisymmetric inlet
+// perturbation illuminates upper and lower defects differently while the
+// outlet condition and total flow rate remain unchanged.
+real excitationAmplitude = getARGV("-excitationAmplitude",0.35);
+
+real dtOpt       = getARGV("-dtOpt",2.0e-4);
+real kappa       = getARGV("-kappa",0.5);
+real tauRD       = getARGV("-tauRD",5.0e-4);
+real ellSens     = getARGV("-ellSens",2.0e-2);
+real maxMoveFrac = getARGV("-maxMoveFrac",0.30);
+real designPad   = getARGV("-designPad",0.00);
+real wallGuard   = getARGV("-wallGuard",0.08);
+real backtrackFactor = getARGV("-backtrackFactor",0.5);
+real objectiveTolerance = getARGV("-objectiveTolerance",1.0e-8);
+real discrepancyFactor = getARGV("-discrepancyFactor",1.05);
+real tolMerit = getARGV("-tolMerit",1.0e-7);
+
+// The truth has a known membrane location. With fullDesign=1, the inverse
+// design is free to change material throughout the entire computational domain.
+real x0 = 0.0;
+real x1 = 3.0;
+real y0 = 0.0;
+real y1 = 1.0;
+real xm0 = getARGV("-xm0",1.30);
+real xm1 = getARGV("-xm1",1.70);
+
+// Local fluid-side collar around the membrane. In fullDesign=1 mode this
+// observation region overlaps the admissible design; this is intentional.
+// Omega_obs = ([collarXa,collarXb] x [0,1]) minus
+//             ([obsXa,obsXb] x [obsY0,obsY1]).
+// The transition is placed on the observation side of each inner edge. With
+// fullDesign=0, the continuous mask vanishes throughout the membrane design;
+// a tiny discrete overlap may remain due to P1 interpolation of the mask.
+real obsXa = getARGV("-obsXa",1.25);
+real obsXb = getARGV("-obsXb",1.75);
+real obsY0 = getARGV("-obsY0",0.03);
+real obsY1 = getARGV("-obsY1",0.97);
+real obsTransition = getARGV("-obsTransition",0.02);
+real collarXa = getARGV("-collarXa",1.00);
+real collarXb = getARGV("-collarXb",2.00);
+// Side intervals are [obsXa-sideShift-sideWidth,obsXa-sideShift] and
+// [obsXb+sideShift,obsXb+sideShift+sideWidth]. The y range is [0,1].
+real sideShift = getARGV("-sideShift",0.0375);
+real sideWidth = getARGV("-sideWidth",0.10);
+real leftOuter = obsXa-sideShift-sideWidth;
+real leftInner = obsXa-sideShift;
+real rightInner = obsXb+sideShift;
+real rightOuter = obsXb+sideShift+sideWidth;
+
+if ((nx < 60) || (ny < 20) || (nxTruth <= nx) || (nyTruth <= ny) ||
+    (maxUpdates < 0) || (gammaPer < 0.0) || (eps <= 0.0) ||
+    (mu <= 0.0) || (kp <= 0.0) || (alphaBJS < 0.0) ||
+    (pressureGauge <= 0.0) ||
+    (zetaNormal <= 0.0) ||
+    (reinitEvery < 0) ||
+    (etaErsatz <= 0.0) || (etaErsatz >= 1.0) ||
+    (dtOpt <= 0.0) || (kappa <= 0.0) || (tauRD < 0.0) ||
+    (ellSens < 0.0) || (maxMoveFrac <= 0.0) ||
+    (designPad < 0.0) || (wallGuard < 0.0) ||
+    (2.0*wallGuard >= y1-y0) ||
+    (xm0 <= x0) || (xm1 >= x1) || (xm0 >= xm1) ||
+    (obsXa <= x0+obsTransition) || (obsXa >= xm1) ||
+    (obsXb <= xm0) || (obsXb >= x1-obsTransition) ||
+    (obsY0 <= y0+obsTransition) || (obsY0 > y0+wallGuard) ||
+    (obsY1 < y1-wallGuard) || (obsY1 >= y1-obsTransition) ||
+    (collarXa <= x0+obsTransition) || (collarXa >= obsXa-obsTransition) ||
+    (collarXb <= obsXb+obsTransition) || (collarXb >= x1-obsTransition) ||
+    (obsTransition <= 0.0) ||
+    (2.0*obsTransition >= min(obsXb-obsXa,obsY1-obsY0)) ||
+    ((normalizeData != 0) && (normalizeData != 1)) ||
+    ((fullObservation != 0) && (fullObservation != 1)) ||
+    ((fullDesign != 0) && (fullDesign != 1)) ||
+    ((sideBands != 0) && (sideBands != 1)) ||
+    ((includeTopBottom != 0) && (includeTopBottom != 1)) ||
+    (sideShift < 0.0) || (sideWidth <= 2.0*obsTransition) ||
+    (leftOuter < x0) || (rightOuter > x1) ||
+    ((finalReinit != 0) && (finalReinit != 1)) ||
+    ((differentiateBJS != 0) && (differentiateBJS != 1)) ||
+    ((writeVTK != 0) && (writeVTK != 1)) ||
+    ((debugMetrics != 0) && (debugMetrics != 1)) ||
+    ((useLineSearch != 0) && (useLineSearch != 1)) ||
+    ((useDiscrepancy != 0) && (useDiscrepancy != 1)) ||
+    ((useMeritStopping != 0) && (useMeritStopping != 1)) ||
+    (maxBacktrack < 0) || (minIter < 1) ||
+    (backtrackFactor <= 0.0) || (backtrackFactor >= 1.0) ||
+    (objectiveTolerance < 0.0) || (discrepancyFactor < 1.0) ||
+    (tolMerit < 0.0) ||
+    (saveEvery < 0) || (plotEvery < 0) || (noiseLevel < 0.0) ||
+    (excitationAmplitude < 0.0) || (excitationAmplitude >= 1.0))
+{
+    cout << "Error: invalid boundary-ring observation parameter." << endl;
+    exit(3);
+}
+
+int inflow  = 44;
+int outflow = 22;
+int wall    = 33;
+
+real phaseScale = 1.0-etaErsatz;
+real distMax = sqrt((x1-x0)^2+(y1-y0)^2);
+real maxReactionMove = maxMoveFrac*eps;
+real membraneWidth = xm1-xm0;
+
+func holeXLeft = (x <= obsXa-obsTransition) ? 0.0 :
+                 ((x >= obsXa) ? 1.0 :
+                  0.5*(1.0+sin(pi*(x-obsXa+0.5*obsTransition)/obsTransition)));
+func holeXRight = (x <= obsXb) ? 1.0 :
+                  ((x >= obsXb+obsTransition) ? 0.0 :
+                   0.5*(1.0-sin(pi*(x-obsXb-0.5*obsTransition)/obsTransition)));
+func holeYBottom = (y <= obsY0-obsTransition) ? 0.0 :
+                   ((y >= obsY0) ? 1.0 :
+                    0.5*(1.0+sin(pi*(y-obsY0+0.5*obsTransition)/obsTransition)));
+func holeYTop = (y <= obsY1) ? 1.0 :
+                ((y >= obsY1+obsTransition) ? 0.0 :
+                 0.5*(1.0-sin(pi*(y-obsY1-0.5*obsTransition)/obsTransition)));
+func collarLeft = (x <= collarXa) ? 0.0 :
+                  ((x >= collarXa+obsTransition) ? 1.0 :
+                   0.5*(1.0+sin(pi*(x-collarXa-0.5*obsTransition)/obsTransition)));
+func collarRight = (x <= collarXb-obsTransition) ? 1.0 :
+                   ((x >= collarXb) ? 0.0 :
+                    0.5*(1.0-sin(pi*(x-collarXb+0.5*obsTransition)/obsTransition)));
+func leftRise = (x <= leftOuter) ? 0.0 :
+                ((x >= leftOuter+obsTransition) ? 1.0 :
+                 0.5*(1.0+sin(pi*(x-leftOuter-0.5*obsTransition)/obsTransition)));
+func leftFall = (x <= leftInner-obsTransition) ? 1.0 :
+                ((x >= leftInner) ? 0.0 :
+                 0.5*(1.0-sin(pi*(x-leftInner+0.5*obsTransition)/obsTransition)));
+func rightRise = (x <= rightInner) ? 0.0 :
+                 ((x >= rightInner+obsTransition) ? 1.0 :
+                  0.5*(1.0+sin(pi*(x-rightInner-0.5*obsTransition)/obsTransition)));
+func rightFall = (x <= rightOuter-obsTransition) ? 1.0 :
+                 ((x >= rightOuter) ? 0.0 :
+                  0.5*(1.0-sin(pi*(x-rightOuter+0.5*obsTransition)/obsTransition)));
+func sideMaskFun = leftRise*leftFall+rightRise*rightFall;
+func topBottomMaskFun = holeXLeft*holeXRight*(1.0-holeYBottom*holeYTop);
+func obsMaskFun = (fullObservation == 1) ? 1.0 :
+                  ((sideBands == 1) ?
+                   sideMaskFun+(1.0-sideMaskFun)*includeTopBottom*topBottomMaskFun :
+                   collarLeft*collarRight*(1.0-holeYBottom*holeYTop*holeXLeft*holeXRight));
+string observationType = "local_membrane_collar";
+if (fullObservation == 1) observationType = "full_domain";
+if ((fullObservation == 0) && (sideBands == 1)) observationType = "lateral_bands";
+if ((fullObservation == 0) && (sideBands == 1) && (includeTopBottom == 1))
+    observationType = "lateral_bands_plus_fixed_top_bottom";
+
+macro strain(a1,a2,b1,b2) ( dx(a1)*dx(b1)
+                          + 0.5*(dy(a1)+dx(a2))*(dy(b1)+dx(b2))
+                          + dy(a2)*dy(b2) ) //
+
+macro Div(a1,a2) ( dx(a1)+dy(a2) ) //
+
+// Signed classifiers: positive only in porous membrane material.
+// Two manufacturing defects are offset from the five initial candidate slots.
+// A modest longitudinal drift tests recovery of geometry beyond slot selection.
+// Compatible Dirichlet traces: endpoint values vanish and continuum flux is 1.
+func inletBase = 6.0*y*(1.0-y);
+func inletSecond = inletBase*(1.0+excitationAmplitude*sin(2.0*pi*y));
+
+func sMem = (x-xm0)/membraneWidth;
+func membraneSD = min(x-xm0,xm1-x);
+
+func upperCenter = 0.65+0.025*sMem;
+func upperHalfWidth = 0.055;
+func lowerCenter = 0.35-0.020*sMem;
+func lowerHalfWidth = 0.075;
+
+func upperOutside = abs(y-upperCenter)-upperHalfWidth;
+func lowerOutside = abs(y-lowerCenter)-lowerHalfWidth;
+func phiTrueRawFun = min(membraneSD,min(upperOutside,lowerOutside));
+
+real initHalfWidth = getARGV("-initHalfWidth",0.035);
+func initOutside1 = abs(y-0.14)-initHalfWidth;
+func initOutside2 = abs(y-0.32)-initHalfWidth;
+func initOutside3 = abs(y-0.50)-initHalfWidth;
+func initOutside4 = abs(y-0.68)-initHalfWidth;
+func initOutside5 = abs(y-0.86)-initHalfWidth;
+func phiInitialRawFun = min(membraneSD,
+                        min(initOutside1,
+                        min(initOutside2,
+                        min(initOutside3,
+                        min(initOutside4,initOutside5)))));
+
+// -----------------------------------------------------------------------
+// Fine-mesh truth solve (synthetic observation generator)
+// -----------------------------------------------------------------------
+
+border bottomT(t=x0,x1) {x=t;  y=y0; label=wall;};
+border rightT(t=y0,y1)  {x=x1; y=t;  label=outflow;};
+border topT(t=x1,x0)    {x=t;  y=y1; label=wall;};
+border leftT(t=y1,y0)   {x=x0; y=t;  label=inflow;};
+
+mesh ThTruth = buildmesh(bottomT(nxTruth)+rightT(nyTruth)
+                         +topT(nxTruth)+leftT(nyTruth));
+
+fespace VTruth(ThTruth,[P1b,P1b]);
+fespace QTruth(ThTruth,P1);
+fespace LTruth(ThTruth,P1);
+
+VTruth [uT1,uT2],[vT1,vT2];
+VTruth [uTB1,uTB2],[vTB1,vTB2];
+// Keep synthetic velocity observations in the same MINI (P1b) space as the
+// state.  Storing them in scalar P1 fields would silently discard the bubble
+// degrees of freedom and create an artificial data/model discrepancy.
+VTruth [obsFine1,obsFine2],[obsFineB1,obsFineB2];
+QTruth pT,qT,pTB,qTB;
+LTruth phiTRaw,phiT,phiTReinit,HepsT,HfT,HpT,deltaT;
+LTruth gradT,nT1,nT2,truthMagT;
+LTruth rawNoiseT1,rawNoiseT2,rawNoiseTB1,rawNoiseTB2,noiseT1,noiseT2;
+LTruth noiseTB1,noiseTB2,obsMagT,obsMaskT,obsMagTB;
+
+phiTRaw = phiTrueRawFun;
+distance(ThTruth,phiTRaw,phiTReinit[],distmax=distMax);
+phiT = phiTReinit;
+gradT = sqrt(dx(phiT)^2+dy(phiT)^2+zetaNormal^2);
+nT1 = dx(phiT)/gradT;
+nT2 = dy(phiT)/gradT;
+
+HepsT = (phiT < -eps) ? 0.0 :
+         ((phiT > eps) ? 1.0 :
+         0.5*(1.0+phiT/eps+sin(pi*phiT/eps)/pi));
+HfT = etaErsatz+phaseScale*(1.0-HepsT);
+HpT = etaErsatz+phaseScale*HepsT;
+deltaT = (abs(phiT) <= eps) ?
+         (1.0/(2.0*eps))*(1.0+cos(pi*phiT/eps)) : 0.0;
+obsMaskT = obsMaskFun;
+
+macro HqT() ((phiT < -eps) ? 0.0 : ((phiT > eps) ? 1.0 : 0.5*(1.0+phiT/eps+sin(pi*phiT/eps)/pi))) //
+macro FqT() (etaErsatz+phaseScale*(1.0-HqT)) //
+macro PqT() (etaErsatz+phaseScale*HqT) //
+macro DqT() ((abs(phiT)<=eps) ? (1.0+cos(pi*phiT/eps))/(2.0*eps) : 0.0) //
+macro DpqT() ((abs(phiT)<=eps) ? -pi*sin(pi*phiT/eps)/(2.0*eps^2) : 0.0) //
+macro gqT() (sqrt(dx(phiT)^2+dy(phiT)^2+zetaNormal^2)) //
+macro nqT1() (dx(phiT)/gqT) //
+macro nqT2() (dy(phiT)/gqT) //
+
+macro ProjDotT(a1,a2,b1,b2) (
+    (a1-(a1*nqT1+a2*nqT2)*nqT1)*(b1-(b1*nqT1+b2*nqT2)*nqT1)
+  + (a2-(a1*nqT1+a2*nqT2)*nqT2)*(b2-(b1*nqT1+b2*nqT2)*nqT2) ) //
+
+fespace XTruth(ThTruth,[P1b,P1b,P1]);
+XTruth [mixTA1,mixTA2,mixTAP],[mixTB1,mixTB2,mixTBP];
+varf TruthForm([mx1,mx2,mp],[tx1,tx2,tp]) =
+      int2d(ThTruth,qforder=qOrder)( FqT*2.0*mu*strain(mx1,mx2,tx1,tx2) )
+    + int2d(ThTruth,qforder=qOrder)( PqT*(mu/kp)*(mx1*tx1+mx2*tx2) )
+    - int2d(ThTruth,qforder=qOrder)( mp*Div(tx1,tx2)+tp*Div(mx1,mx2) )
+    + int2d(ThTruth,qforder=qOrder)( pressureGauge*mp*tp )
+    + int2d(ThTruth,qforder=qOrder)( DqT*gqT*(alphaBJS*mu/sqrt(kp))
+                    *ProjDotT(mx1,mx2,tx1,tx2) )
+    + on(inflow,outflow,mx1=inletBase,mx2=0.0)
+    + on(wall,mx1=0.0,mx2=0.0);
+
+varf TruthFormB([mx1,mx2,mp],[tx1,tx2,tp]) =
+      int2d(ThTruth,qforder=qOrder)( FqT*2.0*mu*strain(mx1,mx2,tx1,tx2) )
+    + int2d(ThTruth,qforder=qOrder)( PqT*(mu/kp)*(mx1*tx1+mx2*tx2) )
+    - int2d(ThTruth,qforder=qOrder)( mp*Div(tx1,tx2)+tp*Div(mx1,mx2) )
+    + int2d(ThTruth,qforder=qOrder)( pressureGauge*mp*tp )
+    + int2d(ThTruth,qforder=qOrder)( DqT*gqT*(alphaBJS*mu/sqrt(kp))
+                    *ProjDotT(mx1,mx2,tx1,tx2) )
+    + on(inflow,mx1=inletSecond,mx2=0.0)
+    + on(outflow,mx1=inletBase,mx2=0.0)
+    + on(wall,mx1=0.0,mx2=0.0);
+
+
+matrix truthMatrix=TruthForm(XTruth,XTruth,solver=UMFPACK);
+real[int] truthRhsA=TruthForm(0,XTruth);
+real[int] truthRhsB=TruthFormB(0,XTruth);
+mixTA1[]=truthMatrix^-1*truthRhsA;
+mixTB1[]=truthMatrix^-1*truthRhsB;
+[uT1,uT2]=[mixTA1,mixTA2]; pT=mixTAP;
+[uTB1,uTB2]=[mixTB1,mixTB2]; pTB=mixTBP;
+real truthArea = int2d(ThTruth,qforder=qOrder)(1.0);
+real meanPT = int2d(ThTruth,qforder=qOrder)(pT)/truthArea;
+pT = pT-meanPT;
+real meanPTB = int2d(ThTruth,qforder=qOrder)(pTB)/truthArea;
+pTB = pTB-meanPTB;
+truthMagT = sqrt(uT1^2+uT2^2);
+obsMagTB = sqrt(uTB1^2+uTB2^2);
+
+// Independent spatial noise fields are used for the two load cases. A fixed
+// seed preserves the same draws when comparing different noise amplitudes.
+srandom(seed);
+for (int i=0; i<noiseT1[].n; i=i+2)
+{
+    real r1 = max(randreal1(),1.0e-14);
+    real r2 = randreal1();
+    real radius = sqrt(-2.0*log(r1));
+        rawNoiseT1[][i] = radius*cos(2.0*pi*r2);
+        rawNoiseT2[][i] = radius*sin(2.0*pi*r2);
+    if (i+1 < noiseT1[].n)
+    {
+        r1 = max(randreal1(),1.0e-14);
+        r2 = randreal1();
+        radius = sqrt(-2.0*log(r1));
+        rawNoiseT1[][i+1] = radius*cos(2.0*pi*r2);
+        rawNoiseT2[][i+1] = radius*sin(2.0*pi*r2);
+    }
+}
+for (int i=0; i<noiseTB1[].n; i=i+2)
+{
+    real r1 = max(randreal1(),1.0e-14);
+    real r2 = randreal1();
+    real radius = sqrt(-2.0*log(r1));
+    rawNoiseTB1[][i] = radius*cos(2.0*pi*r2);
+    rawNoiseTB2[][i] = radius*sin(2.0*pi*r2);
+    if (i+1 < noiseTB1[].n)
+    {
+        r1 = max(randreal1(),1.0e-14);
+        r2 = randreal1();
+        radius = sqrt(-2.0*log(r1));
+        rawNoiseTB1[][i+1] = radius*cos(2.0*pi*r2);
+        rawNoiseTB2[][i+1] = radius*sin(2.0*pi*r2);
+    }
+}
+// The quoted 0/3/5% noise is defined in the observation-window norm, not
+// in the full-domain norm.
+real truthObsNormFine = sqrt(int2d(ThTruth,qforder=qOrder)(obsMaskT*(uT1^2+uT2^2)));
+real rawNoiseNormFine = sqrt(int2d(ThTruth,qforder=qOrder)(obsMaskT*(rawNoiseT1^2+rawNoiseT2^2)));
+real fineNoiseScale = noiseLevel*truthObsNormFine/max(rawNoiseNormFine,1.0e-14);
+real truthObsNormFineB = sqrt(int2d(ThTruth,qforder=qOrder)(obsMaskT*(uTB1^2+uTB2^2)));
+real rawNoiseNormFineB = sqrt(int2d(ThTruth,qforder=qOrder)(obsMaskT*(rawNoiseTB1^2+rawNoiseTB2^2)));
+real fineNoiseScaleB = noiseLevel*truthObsNormFineB/max(rawNoiseNormFineB,1.0e-14);
+noiseT1 = fineNoiseScale*rawNoiseT1;
+noiseT2 = fineNoiseScale*rawNoiseT2;
+noiseTB1 = fineNoiseScaleB*rawNoiseTB1;
+noiseTB2 = fineNoiseScaleB*rawNoiseTB2;
+[obsFine1,obsFine2] = [uT1+noiseT1,uT2+noiseT2];
+[obsFineB1,obsFineB2] = [uTB1+noiseTB1,uTB2+noiseTB2];
+obsMagT = sqrt(obsFine1^2+obsFine2^2);
+obsMagTB = sqrt(obsFineB1^2+obsFineB2^2);
+
+real lenInT = int1d(ThTruth,inflow)(1.0);
+real lenOutT = int1d(ThTruth,outflow)(1.0);
+real qInTruth = int1d(ThTruth,inflow)(uT1)/lenInT;
+real qOutTruth = int1d(ThTruth,outflow)(uT1)/lenOutT;
+real pInTruth = int1d(ThTruth,inflow)(pT)/lenInT;
+real pOutTruth = int1d(ThTruth,outflow)(pT)/lenOutT;
+real pressureDropTruth = pInTruth-pOutTruth;
+real resistanceTruth = pressureDropTruth/max(abs(qInTruth),1.0e-14);
+
+if (writeVTK == 1)
+    savevtk("truth_fine.vtu",ThTruth,phiT,HfT,uT1,uT2,truthMagT,pT,
+            obsFine1,obsFine2,obsMagT,
+            dataname="phi_true Hf_true u1_true u2_true umag_true p_true u1_obs u2_obs umag_obs");
+
+// Manuscript field file: true Heaviside function and true flow field.
+{
+    ofstream truthFile("Truth.dat");
+    truthFile.precision(16);
+    truthFile << "Variables=X,Y,phi,Hf,u1,u2,umag,p,u1_obs,u2_obs,umag_obs,obs_mask" << endl;
+    truthFile << "Zone N=" << ThTruth.nv << ", E=" << ThTruth.nt
+              << ", F=FEPOINT, ET=TRIANGLE" << endl;
+    for (int i=0; i<ThTruth.nv; i++)
+    {
+        real xx = ThTruth(i).x;
+        real yy = ThTruth(i).y;
+        truthFile << xx << " " << yy << " "
+                  << phiT(xx,yy) << " " << HfT(xx,yy) << " "
+                  << uT1(xx,yy) << " " << uT2(xx,yy) << " "
+                  << truthMagT(xx,yy) << " " << pT(xx,yy) << " "
+                  << obsFine1(xx,yy) << " " << obsFine2(xx,yy) << " "
+                  << obsMagT(xx,yy) << " " << obsMaskT(xx,yy) << endl;
+    }
+    for (int i=0; i<ThTruth.nt; i++)
+        truthFile << ThTruth[i][0]+1 << " " << ThTruth[i][1]+1 << " "
+                  << ThTruth[i][2]+1 << endl;
+}
+
+// -----------------------------------------------------------------------
+// Independent inverse mesh and observation projection
+// -----------------------------------------------------------------------
+
+border bottom(t=x0,x1) {x=t;  y=y0; label=wall;};
+border right(t=y0,y1)  {x=x1; y=t;  label=outflow;};
+border top(t=x1,x0)    {x=t;  y=y1; label=wall;};
+border left(t=y1,y0)   {x=x0; y=t;  label=inflow;};
+
+// Generate the observations on a finer mesh and reconstruct on an independent
+// coarser mesh. This mitigates the discretization inverse crime.  Noise is renormalized after
+// projection, while the remaining nonzero clean-data floor is reported as the
+// discretization/model discrepancy.
+mesh Th = buildmesh(bottom(nx)+right(ny)+top(nx)+left(ny));
+
+fespace Vh(Th,[P1b,P1b]);
+fespace Qh(Th,P1);
+fespace Lh(Th,P1);
+
+Vh [u1,u2],[v1,v2];
+Qh p,q;
+Vh [adj1,adj2],[aTest1,aTest2];
+Qh adjp,aTestp;
+Vh [uB1,uB2],[vB1,vB2];
+Qh pB,qB;
+Vh [adjB1,adjB2],[aTestB1,aTestB2];
+Qh adjpB,aTestpB;
+// Observations and reference velocities must retain the P1b bubble degrees
+// of freedom; otherwise the exact geometry cannot reproduce its own data.
+Vh [true1,true2],[obs1,obs2];
+Vh [trueB1,trueB2],[obsB1,obsB2];
+
+Lh phi,phiOld,phiNew,phiReinit,phiInitial,phiBest,phiLast,phiDag,phiDagRaw,psi;
+Lh Heps,Hf,Hp,deltaEps,deltaPrime,gradPhi,N1,N2;
+Lh HfDag,HpDag,trueMag,trueP,obsMag,obsMask;
+Lh trueMagB,truePB,obsMagB;
+Lh uInit1,uInit2,uInitMag,uFinalMag,velocityErrorMag;
+Lh un,yn,ut1,ut2,yt1,yt2,utDotyt;
+Lh nDotUt,nDotYt,P2u1,P2u2,P2y1,P2y2;
+Lh Gvalue,Hgrad1,Hgrad2,Gdata,Hdata1,Hdata2,GR,w,designMask,membraneMask;
+Lh truthBinary,recBinary,diffBinary,unionBinary;
+Lh hK = hTriangle;
+
+real hm = hK[].max;
+real domainArea = int2d(Th,qforder=qOrder)(1.0);
+
+// Reference geometry and fine-grid observations projected to the inverse grid.
+phiDagRaw = phiTrueRawFun;
+phiDag = phiT;
+[true1,true2] = [uT1,uT2];
+trueP = pT;
+trueMag = sqrt(true1^2+true2^2);
+[obs1,obs2] = [obsFine1,obsFine2];
+[trueB1,trueB2] = [uTB1,uTB2];
+truePB = pTB;
+trueMagB = sqrt(trueB1^2+trueB2^2);
+[obsB1,obsB2] = [obsFineB1,obsFineB2];
+obsMask = obsMaskFun;
+
+// Interpolation from the truth mesh slightly changes the noise norm. Rescale
+// once more on the inverse mesh so the effective level is exact in the norm
+// used by the objective functional.
+real truthObsNorm = sqrt(int2d(Th,qforder=qOrder)(obsMask*(true1^2+true2^2)));
+real projectedNoiseNorm = sqrt(int2d(Th,qforder=qOrder)(obsMask*((obs1-true1)^2+(obs2-true2)^2)));
+real projectedNoiseScale = noiseLevel*truthObsNorm/max(projectedNoiseNorm,1.0e-14);
+[obs1,obs2] = [true1+projectedNoiseScale*(obs1-true1),
+               true2+projectedNoiseScale*(obs2-true2)];
+obsMag = sqrt(obs1^2+obs2^2);
+real truthObsNormB = sqrt(int2d(Th,qforder=qOrder)(obsMask*(trueB1^2+trueB2^2)));
+real projectedNoiseNormB = sqrt(int2d(Th,qforder=qOrder)(obsMask*((obsB1-trueB1)^2+(obsB2-trueB2)^2)));
+real projectedNoiseScaleB = noiseLevel*truthObsNormB/max(projectedNoiseNormB,1.0e-14);
+[obsB1,obsB2] = [trueB1+projectedNoiseScaleB*(obsB1-trueB1),
+                 trueB2+projectedNoiseScaleB*(obsB2-trueB2)];
+obsMagB = sqrt(obsB1^2+obsB2^2);
+real effectiveNoise = sqrt(int2d(Th,qforder=qOrder)(obsMask*((obs1-true1)^2+(obs2-true2)^2
+                                +(obsB1-trueB1)^2+(obsB2-trueB2)^2)))
+                      /max(sqrt(truthObsNorm^2+truthObsNormB^2),1.0e-14);
+real observationMeasure = int2d(Th,qforder=qOrder)(obsMask);
+real observationFraction = observationMeasure/max(domainArea,1.0e-14);
+
+Heps = (phiDag < -eps) ? 0.0 :
+        ((phiDag > eps) ? 1.0 :
+        0.5*(1.0+phiDag/eps+sin(pi*phiDag/eps)/pi));
+HfDag = etaErsatz+phaseScale*(1.0-Heps);
+HpDag = etaErsatz+phaseScale*Heps;
+
+Lh phiInitRaw = phiInitialRawFun;
+distance(Th,phiInitRaw,phiReinit[],distmax=distMax);
+phi = phiReinit;
+phiInitial = phi;
+phiBest = phi;
+
+designMask = (fullDesign == 1) ? 1.0 :
+             (((x >= xm0-designPad) && (x <= xm1+designPad)
+              && (y >= y0+wallGuard) && (y <= y1-wallGuard)) ? 1.0 : 0.0);
+membraneMask = ((x >= xm0) && (x <= xm1)) ? 1.0 : 0.0;
+// P1 interpolation can create a small quadrature overlap even though the
+// continuous observation weight is zero on D; record it for mesh studies.
+real observationDesignOverlap = int2d(Th,qforder=qOrder)(obsMask*designMask);
+if ((fullDesign == 0) && (fullObservation == 0) &&
+    (observationDesignOverlap > 1.0e-5)) {
+    cout << "Error: observation overlaps the updated design region: "
+         << observationDesignOverlap << endl;
+    exit(3);
+}
+
+real obsEnergy = int2d(Th,qforder=qOrder)(obsMask*(obs1^2+obs2^2));
+real obsEnergyB = int2d(Th,qforder=qOrder)(obsMask*(obsB1^2+obsB2^2));
+real dataScale = (normalizeData == 1) ? 0.5/max(obsEnergy,1.0e-14) : 1.0;
+real dataScaleB = (normalizeData == 1) ? 0.5/max(obsEnergyB,1.0e-14) : 1.0;
+real obsNorm = sqrt(obsEnergy+obsEnergyB);
+
+macro Hq() ((phi < -eps) ? 0.0 : ((phi > eps) ? 1.0 : 0.5*(1.0+phi/eps+sin(pi*phi/eps)/pi))) //
+macro Fq() (etaErsatz+phaseScale*(1.0-Hq)) //
+macro Pq() (etaErsatz+phaseScale*Hq) //
+macro Dq() ((abs(phi)<=eps) ? (1.0+cos(pi*phi/eps))/(2.0*eps) : 0.0) //
+macro Dpq() ((abs(phi)<=eps) ? -pi*sin(pi*phi/eps)/(2.0*eps^2) : 0.0) //
+macro gq() (sqrt(dx(phi)^2+dy(phi)^2+zetaNormal^2)) //
+macro nq1() (dx(phi)/gq) //
+macro nq2() (dy(phi)/gq) //
+
+macro ProjDot(a1,a2,b1,b2) (
+    (a1-(a1*nq1+a2*nq2)*nq1)*(b1-(b1*nq1+b2*nq2)*nq1)
+  + (a2-(a1*nq1+a2*nq2)*nq2)*(b2-(b1*nq1+b2*nq2)*nq2) ) //
+
+fespace Xh(Th,[P1b,P1b,P1]);
+Xh [mixA1,mixA2,mixAP],[mixB1,mixB2,mixBP];
+Xh [mixAdj1,mixAdj2,mixAdjP],[mixAdjB1,mixAdjB2,mixAdjBP];
+varf StateForm([mx1,mx2,mp],[tx1,tx2,tp]) =
+      int2d(Th,qforder=qOrder)( Fq*2.0*mu*strain(mx1,mx2,tx1,tx2) )
+    + int2d(Th,qforder=qOrder)( Pq*(mu/kp)*(mx1*tx1+mx2*tx2) )
+    - int2d(Th,qforder=qOrder)( mp*Div(tx1,tx2)+tp*Div(mx1,mx2) )
+    + int2d(Th,qforder=qOrder)( pressureGauge*mp*tp )
+    + int2d(Th,qforder=qOrder)( Dq*gq*(alphaBJS*mu/sqrt(kp))
+                 *ProjDot(mx1,mx2,tx1,tx2) )
+    + on(inflow,outflow,mx1=inletBase,mx2=0.0)
+    + on(wall,mx1=0.0,mx2=0.0);
+
+varf StateFormB([mx1,mx2,mp],[tx1,tx2,tp]) =
+      int2d(Th,qforder=qOrder)( Fq*2.0*mu*strain(mx1,mx2,tx1,tx2) )
+    + int2d(Th,qforder=qOrder)( Pq*(mu/kp)*(mx1*tx1+mx2*tx2) )
+    - int2d(Th,qforder=qOrder)( mp*Div(tx1,tx2)+tp*Div(mx1,mx2) )
+    + int2d(Th,qforder=qOrder)( pressureGauge*mp*tp )
+    + int2d(Th,qforder=qOrder)( Dq*gq*(alphaBJS*mu/sqrt(kp))
+                 *ProjDot(mx1,mx2,tx1,tx2) )
+    + on(inflow,mx1=inletSecond,mx2=0.0)
+    + on(outflow,mx1=inletBase,mx2=0.0)
+    + on(wall,mx1=0.0,mx2=0.0);
+
+
+varf AdjointLoad([mx1,mx2,mp],[tx1,tx2,tp]) =
+ int2d(Th,qforder=qOrder)(dataScale*obsMask*((u1-obs1)*tx1+(u2-obs2)*tx2))
+ +on(inflow,outflow,wall,mx1=0.0,mx2=0.0);
+varf AdjointLoadB([mx1,mx2,mp],[tx1,tx2,tp]) =
+ int2d(Th,qforder=qOrder)(dataScaleB*obsMask*((uB1-obsB1)*tx1+(uB2-obsB2)*tx2))
+ +on(inflow,outflow,wall,mx1=0.0,mx2=0.0);
+matrix stateMatrix;
+real maxStateResidual=0.0,maxAdjointResidual=0.0;
+// The Galerkin mixed operator is symmetric, so the same factorization
+// implements its transpose adjoint.
+// Rebuild whenever phi changes; reuse only at a fixed geometry.
+macro SolveStatePair() {
+ stateMatrix=StateForm(Xh,Xh,solver=UMFPACK);
+ real[int] stateRhsA=StateForm(0,Xh);
+ real[int] stateRhsB=StateFormB(0,Xh);
+ mixA1[]=stateMatrix^-1*stateRhsA;
+ mixB1[]=stateMatrix^-1*stateRhsB;
+ real[int] rrA=stateMatrix*mixA1[]; rrA-=stateRhsA;
+ real[int] rrB=stateMatrix*mixB1[]; rrB-=stateRhsB;
+ real[int] dd=stateMatrix.diag;
+ for (int k=0;k<dd.n;k++) if (abs(dd[k])<1.e20)
+     maxStateResidual=max(maxStateResidual,max(abs(rrA[k]),abs(rrB[k])));
+ [u1,u2]=[mixA1,mixA2]; p=mixAP;
+ [uB1,uB2]=[mixB1,mixB2]; pB=mixBP;
+} //
+macro SolveAdjointA() {
+ real[int] adjRhs=AdjointLoad(0,Xh);
+ mixAdj1[]=stateMatrix^-1*adjRhs;
+ real[int] rr=stateMatrix*mixAdj1[]; rr-=adjRhs;
+ real[int] dd=stateMatrix.diag;
+ for (int k=0;k<dd.n;k++) if (abs(dd[k])<1.e20)
+     maxAdjointResidual=max(maxAdjointResidual,abs(rr[k]));
+ [adj1,adj2]=[mixAdj1,mixAdj2]; adjp=mixAdjP;
+} //
+macro SolveAdjointB() {
+ real[int] adjRhsB=AdjointLoadB(0,Xh);
+ mixAdjB1[]=stateMatrix^-1*adjRhsB;
+ real[int] rr=stateMatrix*mixAdjB1[]; rr-=adjRhsB;
+ real[int] dd=stateMatrix.diag;
+ for (int k=0;k<dd.n;k++) if (abs(dd[k])<1.e20)
+     maxAdjointResidual=max(maxAdjointResidual,abs(rr[k]));
+ [adjB1,adjB2]=[mixAdjB1,mixAdjB2]; adjpB=mixAdjBP;
+} //
+
+// Optional restricted nodal subspace; fullDesign=1 leaves every P1 node free.
+varf RieszMatrix(GR,w) =
+      int2d(Th,qforder=qOrder)(GR*w+ellSens^2*(dx(GR)*dx(w)+dy(GR)*dy(w)));
+macro uq(a1,a2) (a1*nq1+a2*nq2) //
+macro tq1(a1,a2) (a1-uq(a1,a2)*nq1) //
+macro tq2(a1,a2) (a2-uq(a1,a2)*nq2) //
+macro dN1(w) ((dx(w)-nq1*(nq1*dx(w)+nq2*dy(w)))/gq) //
+macro dN2(w) ((dy(w)-nq2*(nq1*dx(w)+nq2*dy(w)))/gq) //
+macro dP1(a1,a2,w) (-dN1(w)*uq(a1,a2)-nq1*(dN1(w)*a1+dN2(w)*a2)) //
+macro dP2(a1,a2,w) (-dN2(w)*uq(a1,a2)-nq2*(dN1(w)*a1+dN2(w)*a2)) //
+macro BjsDot(a1,a2,b1,b2) (tq1(a1,a2)*tq1(b1,b2)+tq2(a1,a2)*tq2(b1,b2)) //
+macro RawDerivative(a1,a2,ap,b1,b2,bp,w) (
+ phaseScale*Dq*(2.0*mu*strain(a1,a2,b1,b2)-(mu/kp)*(a1*b1+a2*b2))*w
+ -differentiateBJS*(alphaBJS*mu/sqrt(kp))*(
+   (dP1(a1,a2,w)*tq1(b1,b2)+dP2(a1,a2,w)*tq2(b1,b2)
+    +tq1(a1,a2)*dP1(b1,b2,w)+tq2(a1,a2)*dP2(b1,b2,w))*Dq*gq
+   +BjsDot(a1,a2,b1,b2)*(Dpq*gq*w+Dq*(nq1*dx(w)+nq2*dy(w))))
+) //
+varf RieszLoad(dummy,w) = int2d(Th,qforder=qOrder)(
+ RawDerivative(u1,u2,p,adj1,adj2,adjp,w)
+ +RawDerivative(uB1,uB2,pB,adjB1,adjB2,adjpB,w)
+ +gammaPer*(Dpq*gq*w+Dq*(nq1*dx(w)+nq2*dy(w))));
+matrix filterMatrix = RieszMatrix(Lh,Lh);
+real[int] filterDiagonal=filterMatrix.diag;
+for (int i=0;i<Lh.ndof;i++)
+    if (designMask[][i]<0.5) filterDiagonal[i]=1.e30;
+filterMatrix.diag=filterDiagonal;
+set(filterMatrix,solver=UMFPACK);
+real trialDt = dtOpt;
+varf RDMatrix(phiNew,psi) =
+      int2d(Th,qforder=qOrder)(phiNew*psi+trialDt*kappa*tauRD
+                 *(dx(phiNew)*dx(psi)+dy(phiNew)*dy(psi)));
+varf RDLoad(dummy,psi) = int2d(Th,qforder=qOrder)((phiOld-trialDt*kappa*Gvalue)*psi);
+
+// -----------------------------------------------------------------------
+// Diagnostics at the exact geometry on the inverse mesh
+// -----------------------------------------------------------------------
+
+phi = phiDag;
+gradPhi = sqrt(dx(phi)^2+dy(phi)^2+zetaNormal^2);
+N1 = dx(phi)/gradPhi;
+N2 = dy(phi)/gradPhi;
+Heps = (phi < -eps) ? 0.0 :
+        ((phi > eps) ? 1.0 :
+        0.5*(1.0+phi/eps+sin(pi*phi/eps)/pi));
+Hf = etaErsatz+phaseScale*(1.0-Heps);
+Hp = etaErsatz+phaseScale*Heps;
+deltaEps = (abs(phi) <= eps) ?
+           (1.0/(2.0*eps))*(1.0+cos(pi*phi/eps)) : 0.0;
+SolveStatePair
+real meanpTarget = int2d(Th,qforder=qOrder)(p)/domainArea;
+p = p-meanpTarget;
+real meanpTargetB = int2d(Th,qforder=qOrder)(pB)/domainArea;
+pB = pB-meanpTargetB;
+real modelDataRawA = 0.5*int2d(Th,qforder=qOrder)(obsMask*((u1-true1)^2+(u2-true2)^2));
+real modelDataRawB = 0.5*int2d(Th,qforder=qOrder)(obsMask*((uB1-trueB1)^2+(uB2-trueB2)^2));
+real modelDataRaw = modelDataRawA+modelDataRawB;
+real relativeModelDiscrepancy = sqrt(2.0*modelDataRaw)
+                              /max(sqrt(truthObsNorm^2+truthObsNormB^2),1.0e-14);
+real targetDataRaw = 0.5*int2d(Th,qforder=qOrder)(obsMask*((u1-obs1)^2+(u2-obs2)^2));
+real targetDataRawB = 0.5*int2d(Th,qforder=qOrder)(obsMask*((uB1-obsB1)^2+(uB2-obsB2)^2));
+real targetData = dataScale*targetDataRaw+dataScaleB*targetDataRawB;
+targetDataRaw = targetDataRaw+targetDataRawB;
+real relativeTargetResidual = sqrt(2.0*targetDataRaw)/max(obsNorm,1.0e-14);
+real noiseFloorRaw = 0.5*int2d(Th,qforder=qOrder)(obsMask*((obs1-true1)^2+(obs2-true2)^2));
+real noiseFloorRawB = 0.5*int2d(Th,qforder=qOrder)(obsMask*((obsB1-trueB1)^2+(obsB2-trueB2)^2));
+real noiseFloor = dataScale*noiseFloorRaw+dataScaleB*noiseFloorRawB;
+phi = phiInitial;
+if (restartPhi != "")
+{
+    Lh vertexIndex;
+    for (int k=0; k<vertexIndex[].n; k++) vertexIndex[][k]=k;
+    ifstream checkpoint(restartPhi);
+    for (int k=0; k<Th.nv; k++)
+    {
+        real xx, yy, val;
+        checkpoint >> xx >> yy >> val;
+        assert(abs(xx-Th(k).x)<1.e-8);
+        assert(abs(yy-Th(k).y)<1.e-8);
+        int index=vertexIndex(Th(k).x,Th(k).y)+0.5;
+        phi[][index]=val;
+    }
+}
+
+// -----------------------------------------------------------------------
+// Optimization loop
+// -----------------------------------------------------------------------
+
+// Compact publication history.  Jtotal is the regularized objective plotted
+// in the manuscript; its components are retained for reviewer verification.
+{
+    ofstream objective("Objective.txt");
+    objective.precision(16);
+    objective << "# iteration Jdata_raw Jdata_scaled Jperimeter Jtotal "
+              << "Jtotal_over_J0 Eobs Jfictitious Joptimization "
+              << "relative_merit_change" << endl;
+}
+
+// Detailed diagnostics are optional and are not needed for manuscript plots.
+if (debugMetrics == 1)
+{
+    ofstream hist("history.csv");
+    hist.precision(16);
+    hist << "iteration,data_misfit_raw,data_misfit_scaled,perimeter_term,"
+         << "total_objective,normalized_objective,relative_observation_residual,"
+         << "relative_truth_velocity_error,phase_mismatch_design,perimeter,"
+         << "mean_eikonal_error,gradient_inf,step_scale,relative_merit_change"
+         << endl;
+}
+
+{
+    ofstream stepHistory("Step.txt");
+    stepHistory.precision(16);
+    stepHistory << "# iteration accepted_dt backtracks accepted_scale "
+                << "trial_Jtotal trial_Joptimization reinit_applied accepted"
+                << endl;
+}
+
+real bestObjective = 1.0e100;
+real initialObjective = -1.0;
+real bestData = 1.0e100;
+int bestIteration = 0;
+int completedIterations = 0;
+int stateReady = 0;
+// 0: maximum iterations; 1: optional discrepancy principle;
+// 2: state/solver failure (reserved); 3: optional line-search convergence;
+// 4: fixed-merit change criterion (4.21).
+int stopCode = 0;
+real previousMerit = -1.0;
+real startClock = clock();
+
+for (int iter=0; iter<nIter; iter++)
+{
+    completedIterations = iter+1;
+
+    gradPhi = sqrt(dx(phi)^2+dy(phi)^2+zetaNormal^2);
+    N1 = dx(phi)/gradPhi;
+    N2 = dy(phi)/gradPhi;
+    Heps = (phi < -eps) ? 0.0 :
+            ((phi > eps) ? 1.0 :
+            0.5*(1.0+phi/eps+sin(pi*phi/eps)/pi));
+    Hf = etaErsatz+phaseScale*(1.0-Heps);
+    Hp = etaErsatz+phaseScale*Heps;
+    deltaEps = (abs(phi) <= eps) ?
+               (1.0/(2.0*eps))*(1.0+cos(pi*phi/eps)) : 0.0;
+    deltaPrime = (abs(phi) <= eps) ?
+                 -(pi/(2.0*eps^2))*sin(pi*phi/eps) : 0.0;
+
+    real meanp = 0.0;
+    if (stateReady == 0)
+    {
+        SolveStatePair
+        meanp = int2d(Th,qforder=qOrder)(p)/domainArea;
+        p = p-meanp;
+        real meanpB = int2d(Th,qforder=qOrder)(pB)/domainArea;
+        pB = pB-meanpB;
+    }
+    else
+        stateReady = 0;
+
+    if (iter == 0)
+    {
+        uInit1 = u1;
+        uInit2 = u2;
+        uInitMag = sqrt(uInit1^2+uInit2^2);
+
+        // Manuscript field file: initial Heaviside function and initial flow.
+        ofstream initialFile("Initial.dat");
+    initialFile.precision(16);
+        initialFile << "Variables=X,Y,phi,Hf,u1,u2,umag,p,obs_mask" << endl;
+        initialFile << "Zone N=" << Th.nv << ", E=" << Th.nt
+                    << ", F=FEPOINT, ET=TRIANGLE" << endl;
+        for (int i=0; i<Th.nv; i++)
+        {
+            real xx = Th(i).x;
+            real yy = Th(i).y;
+            initialFile << xx << " " << yy << " "
+                        << phi(xx,yy) << " " << Hf(xx,yy) << " "
+                        << u1(xx,yy) << " " << u2(xx,yy) << " "
+                        << uInitMag(xx,yy) << " " << p(xx,yy) << " "
+                        << obsMask(xx,yy) << endl;
+        }
+        for (int i=0; i<Th.nt; i++)
+            initialFile << Th[i][0]+1 << " " << Th[i][1]+1 << " "
+                        << Th[i][2]+1 << endl;
+    }
+
+    real JdataRawA = 0.5*int2d(Th,qforder=qOrder)(obsMask*((u1-obs1)^2+(u2-obs2)^2));
+    real JdataRawB = 0.5*int2d(Th,qforder=qOrder)(obsMask*((uB1-obsB1)^2+(uB2-obsB2)^2));
+    real JdataRaw = JdataRawA+JdataRawB;
+    real Jdata = dataScale*JdataRawA+dataScaleB*JdataRawB;
+    real perimeter = int2d(Th,qforder=qOrder)(Dq*gq);
+    real Jper = gammaPer*perimeter;
+    real Jtotal = Jdata+Jper;
+    real Jfictitious = 0.5*tauRD*int2d(Th,qforder=qOrder)(dx(phi)^2+dy(phi)^2);
+    // The reaction--diffusion energy is an algorithmic merit term used only
+    // to stabilize acceptance; Jtotal remains the reported inverse objective.
+    real lineSearchMerit = Jtotal+Jfictitious;
+    if (iter == 0) initialObjective = Jtotal;
+    real relativeMeritChange = (previousMerit < 0.0) ? 1.0 :
+        abs(Jtotal-previousMerit)/max(1.0,abs(previousMerit));
+    real normalizedObjective = Jtotal/max(initialObjective,1.0e-30);
+    real obsResidual = sqrt(2.0*JdataRaw)/max(obsNorm,1.0e-14);
+    real truthVelocityError =
+        sqrt(int2d(Th,qforder=qOrder)((u1-true1)^2+(u2-true2)^2
+                      +(uB1-trueB1)^2+(uB2-trueB2)^2))
+        /max(sqrt(int2d(Th,qforder=qOrder)(true1^2+true2^2+trueB1^2+trueB2^2)),1.0e-14);
+    real phaseMismatch = int2d(Th,qforder=qOrder)(membraneMask*abs(Hf-HfDag))
+                       /max(int2d(Th,qforder=qOrder)(membraneMask),1.0e-14);
+    real eikonal = int2d(Th,qforder=qOrder)(designMask
+                   *abs(sqrt(dx(phi)^2+dy(phi)^2)-1.0))
+                   /max(int2d(Th,qforder=qOrder)(designMask),1.0e-14);
+
+    if (Jtotal < bestObjective)
+    {
+        bestObjective = Jtotal;
+        bestData = Jdata;
+        bestIteration = iter;
+        phiBest = phi;
+    }
+
+    SolveAdjointA
+    real meanAdjp = int2d(Th,qforder=qOrder)(adjp)/domainArea;
+    adjp = adjp-meanAdjp;
+
+    SolveAdjointB
+    real meanAdjpB = int2d(Th,qforder=qOrder)(adjpB)/domainArea;
+    adjpB = adjpB-meanAdjpB;
+
+    real[int] filterRhs=RieszLoad(0,Lh);
+    for (int i=0;i<Lh.ndof;i++)
+        if (designMask[][i]<0.5) filterRhs[i]=0.0;
+
+    if (taylorCheck==1 && iter==0) {
+        Lh basePhi=phi;
+        Lh direction=sin(pi*(x-1.2)/0.6)*sin(pi*(y-0.08)/0.84);
+        for(int i=0;i<Lh.ndof;i++)
+            if(designMask[][i]<0.5) direction[][i]=0.0;
+        direction[]=direction[]/max(abs(direction[].min),abs(direction[].max));
+        real directional=filterRhs'*direction[];
+        ofstream tt("Taylor.csv");tt.precision(16);
+        tt << "step,objective,directional_derivative,remainder,order" << endl;
+        real previousR=-1.0;
+        for(int k=0;k<7;k++) {
+            real step=2.e-4/(2.0^k);
+            phi=basePhi+step*direction;
+            SolveStatePair
+            real val=0.5*dataScale*int2d(Th,qforder=qOrder)(obsMask*((u1-obs1)^2+(u2-obs2)^2))
+                    +0.5*dataScaleB*int2d(Th,qforder=qOrder)(obsMask*((uB1-obsB1)^2+(uB2-obsB2)^2))
+                    +gammaPer*int2d(Th,qforder=qOrder)(Dq*gq);
+            real rem=abs(val-Jtotal-step*directional);
+            real order=(previousR>0.0) ? log(previousR/max(rem,1.e-30))/log(2.0) : -1.0;
+            tt << step << "," << val << "," << directional << "," << rem << "," << order << endl;
+            cout << "Taylor step=" << step << " remainder=" << rem << " order=" << order << endl;
+            previousR=rem;
+        }
+        exit(0);
+    }
+    GR[]=filterMatrix^-1*filterRhs;
+    real gradientInf = max(abs(GR[].min),abs(GR[].max));
+    real stepScale = 1.0;
+    if (dtOpt*kappa*gradientInf > maxReactionMove)
+        stepScale = maxReactionMove/(dtOpt*kappa*gradientInf);
+
+    {
+        ofstream objective("Objective.txt",append);
+    objective.precision(16);
+        objective << iter << " " << JdataRaw << " " << Jdata << " "
+                  << Jper << " " << Jtotal << " " << normalizedObjective
+                  << " " << obsResidual << " " << Jfictitious
+                  << " " << lineSearchMerit << " " << relativeMeritChange
+                  << endl;
+    }
+
+    if (debugMetrics == 1)
+    {
+        ofstream hist("history.csv",append);
+    hist.precision(16);
+        hist << iter << "," << JdataRaw << "," << Jdata << ","
+             << Jper << "," << Jtotal << "," << normalizedObjective << ","
+             << obsResidual << "," << truthVelocityError << ","
+             << phaseMismatch << "," << perimeter << "," << eikonal << ","
+             << gradientInf << "," << stepScale << ","
+             << relativeMeritChange << endl;
+    }
+
+    // Optional topology-evolution snapshots.  The saved phase and flow are
+    // consistent because both correspond to the pre-update state at iter+1.
+    if ((saveEvery > 0) && (((iter+1) % max(saveEvery,1)) == 0))
+    {
+        uFinalMag = sqrt(u1^2+u2^2);
+        string checkpointName = "Iter_"+(iter+1)+".dat";
+        ofstream checkpoint(checkpointName);
+    checkpoint.precision(16);
+        checkpoint << "Variables=X,Y,phi,Hf,u1,u2,umag,p,obs_mask" << endl;
+        checkpoint << "Zone N=" << Th.nv << ", E=" << Th.nt
+                   << ", F=FEPOINT, ET=TRIANGLE" << endl;
+        for (int i=0; i<Th.nv; i++)
+        {
+            real xx = Th(i).x;
+            real yy = Th(i).y;
+            checkpoint << xx << " " << yy << " "
+                       << phi(xx,yy) << " " << Hf(xx,yy) << " "
+                       << u1(xx,yy) << " " << u2(xx,yy) << " "
+                       << uFinalMag(xx,yy) << " " << p(xx,yy) << " "
+                       << obsMask(xx,yy) << endl;
+        }
+        for (int i=0; i<Th.nt; i++)
+            checkpoint << Th[i][0]+1 << " " << Th[i][1]+1 << " "
+                       << Th[i][2]+1 << endl;
+    }
+
+    if ((iter == 0) || (((iter+1) % 10) == 0) || (iter+1 == nIter))
+        cout << "updates=" << iter
+             << " J=" << Jtotal
+             << " J/J0=" << normalizedObjective
+             << " residual=" << obsResidual
+             << " phase=" << phaseMismatch
+             << " gradInf=" << gradientInf
+             << " scale=" << stepScale << endl;
+
+    if ((plotEvery > 0) && (((iter+1) % max(plotEvery,1)) == 0))
+    {
+        string plotCaption = caseName+": iteration "+(iter+1)+", J="+Jtotal;
+        plot(Hf,fill=1,value=0,wait=0,cmm=plotCaption);
+    }
+
+    if ((useDiscrepancy == 1) && (iter+1 >= minIter) &&
+        (obsResidual <= discrepancyFactor*relativeTargetResidual))
+    {
+        stopCode = 1;
+        cout << "Discrepancy stopping at iteration " << iter+1 << endl;
+        break;
+    }
+
+    // For the inverse problem, M_{2,h}=Jtotal in manuscript Eq. (4.21).
+    // Use the same fixed-merit stopping rule; no truth-dependent quantity
+    // enters this decision.
+    if ((useMeritStopping == 1) && (previousMerit >= 0.0) &&
+        (relativeMeritChange <= tolMerit))
+    {
+        stopCode = 4;
+        cout << "Fixed-merit stopping at iteration " << iter+1
+             << ", relative change = " << relativeMeritChange << endl;
+        break;
+    }
+    previousMerit = Jtotal;
+
+    if (iter+1 == nIter) break;
+
+    // Production runs take one fixed-step trial. Optional backtracking on the
+    // complete regularized objective is retained for diagnostic runs.
+    phiOld = phi;
+    int doReinit = 0;
+    if (reinitEvery > 0)
+        if (((iter+1) % max(reinitEvery,1)) == 0) doReinit = 1;
+
+    int accepted = 0;
+    int acceptedReinit = 0;
+    int backtracks = 0;
+    int numberTrials = (useLineSearch == 1) ? maxBacktrack+1 : 1;
+    int totalTrials = numberTrials;
+    trialDt = dtOpt;
+    real acceptedDt = 0.0;
+    real acceptedScale = 0.0;
+    real trialObjective = Jtotal;
+    real trialMerit = lineSearchMerit;
+
+    for (int bt=0; bt<totalTrials; bt++)
+    {
+        real trialScale = 1.0;
+        if (trialDt*kappa*gradientInf > maxReactionMove)
+            trialScale = maxReactionMove/(trialDt*kappa*gradientInf);
+
+        Gvalue = trialScale*designMask*GR;
+        matrix rdMatrix=RDMatrix(Lh,Lh);
+        real[int] rdRhs=RDLoad(0,Lh);
+        real[int] rdDiagonal=rdMatrix.diag;
+        for (int i=0;i<Lh.ndof;i++)
+            if (designMask[][i]<0.5) {
+                rdDiagonal[i]=1.e30;
+                rdRhs[i]=1.e30*phiInitial[][i];
+            }
+        rdMatrix.diag=rdDiagonal;
+        set(rdMatrix,solver=UMFPACK);
+        phiNew[]=rdMatrix^-1*rdRhs;
+        phi = phiNew;
+        for (int fixedNode=0; fixedNode<phi[].n; fixedNode++)
+            if (designMask[][fixedNode] < 0.5)
+                phi[][fixedNode] = phiInitial[][fixedNode];
+
+        gradPhi = sqrt(dx(phi)^2+dy(phi)^2+zetaNormal^2);
+        N1 = dx(phi)/gradPhi;
+        N2 = dy(phi)/gradPhi;
+        Heps = (phi < -eps) ? 0.0 :
+                ((phi > eps) ? 1.0 :
+                0.5*(1.0+phi/eps+sin(pi*phi/eps)/pi));
+        Hf = etaErsatz+phaseScale*(1.0-Heps);
+        Hp = etaErsatz+phaseScale*Heps;
+        deltaEps = (abs(phi) <= eps) ?
+                   (1.0/(2.0*eps))*(1.0+cos(pi*phi/eps)) : 0.0;
+
+        real meanpTrial=0.0,meanpTrialB=0.0,trialDataRawA=0.0,trialDataRawB=0.0;
+        real trialData=0.0,trialPerimeter=0.0,trialFictitious=0.0;
+        int immediateReinit=(doReinit==1 && phi[].min<0.0 && phi[].max>0.0);
+        if (useLineSearch==1 || immediateReinit==0) {
+        SolveStatePair
+        meanpTrial = int2d(Th,qforder=qOrder)(p)/domainArea;
+        p = p-meanpTrial;
+        meanpTrialB = int2d(Th,qforder=qOrder)(pB)/domainArea;
+        pB = pB-meanpTrialB;
+        trialDataRawA = 0.5*int2d(Th,qforder=qOrder)(obsMask
+                            *((u1-obs1)^2+(u2-obs2)^2));
+        trialDataRawB = 0.5*int2d(Th,qforder=qOrder)(obsMask
+                            *((uB1-obsB1)^2+(uB2-obsB2)^2));
+        trialData = dataScale*trialDataRawA+dataScaleB*trialDataRawB;
+        trialPerimeter = int2d(Th,qforder=qOrder)(Dq*gq);
+        trialObjective = trialData+gammaPer*trialPerimeter;
+        trialFictitious =
+             0.5*tauRD*int2d(Th,qforder=qOrder)(dx(phi)^2+dy(phi)^2);
+        trialMerit = trialObjective+trialFictitious;
+
+        }
+
+        // Relative roundoff allowance: using max(1,J) would permit artificial
+        // O(1e-8) increases once J is O(1e-3).
+        real acceptanceTolerance =
+             objectiveTolerance*max(abs(lineSearchMerit),1.0e-12);
+        if ((useLineSearch == 0) ||
+            (trialMerit <= lineSearchMerit+acceptanceTolerance))
+        {
+            accepted = 1;
+            acceptedDt = trialDt;
+            acceptedScale = trialScale;
+            // Discrete reinitialization can move the interface and change the objective;
+            // not a trial descent step.  Apply it only after line search has
+            // accepted the reaction--diffusion update, then recompute the
+            // state and all objective values for the projected design.
+            if ((doReinit == 1) && (phi[].min < 0.0) && (phi[].max > 0.0))
+            {
+                distance(Th,phi,phiReinit[],distmax=distMax);
+                phi = phiReinit;
+                for (int fixedNode=0; fixedNode<phi[].n; fixedNode++)
+                    if (designMask[][fixedNode] < 0.5)
+                        phi[][fixedNode] = phiInitial[][fixedNode];
+                acceptedReinit = 1;
+
+                gradPhi = sqrt(dx(phi)^2+dy(phi)^2+zetaNormal^2);
+                N1 = dx(phi)/gradPhi;
+                N2 = dy(phi)/gradPhi;
+                Heps = (phi < -eps) ? 0.0 :
+                        ((phi > eps) ? 1.0 :
+                        0.5*(1.0+phi/eps+sin(pi*phi/eps)/pi));
+                Hf = etaErsatz+phaseScale*(1.0-Heps);
+                Hp = etaErsatz+phaseScale*Heps;
+                deltaEps = (abs(phi) <= eps) ?
+                           (1.0/(2.0*eps))*(1.0+cos(pi*phi/eps)) : 0.0;
+
+                SolveStatePair
+                meanpTrial = int2d(Th,qforder=qOrder)(p)/domainArea;
+                p = p-meanpTrial;
+                meanpTrialB = int2d(Th,qforder=qOrder)(pB)/domainArea;
+                pB = pB-meanpTrialB;
+                trialDataRawA = 0.5*int2d(Th,qforder=qOrder)(obsMask
+                                    *((u1-obs1)^2+(u2-obs2)^2));
+                trialDataRawB = 0.5*int2d(Th,qforder=qOrder)(obsMask
+                                    *((uB1-obsB1)^2+(uB2-obsB2)^2));
+                trialData = dataScale*trialDataRawA
+                           +dataScaleB*trialDataRawB;
+                trialPerimeter = int2d(Th,qforder=qOrder)(Dq*gq);
+                trialObjective = trialData+gammaPer*trialPerimeter;
+                trialFictitious =
+                    0.5*tauRD*int2d(Th,qforder=qOrder)(dx(phi)^2+dy(phi)^2);
+                trialMerit = trialObjective+trialFictitious;
+            }
+            stateReady = 1;
+            break;
+        }
+
+        phi = phiOld;
+        trialDt = backtrackFactor*trialDt;
+        backtracks = backtracks+1;
+    }
+
+    {
+        ofstream stepHistory("Step.txt",append);
+    stepHistory.precision(16);
+        stepHistory << iter+1 << " " << acceptedDt << " " << backtracks
+                    << " " << acceptedScale << " " << trialObjective
+                    << " " << trialMerit << " " << acceptedReinit
+                    << " " << accepted << endl;
+    }
+
+    if (accepted == 0)
+    {
+        phi = phiOld;
+        stopCode = 3;
+        cout << "Line-search failed at evaluated record "
+             << iter+1 << endl;
+        break;
+    }
+}
+
+real elapsedSeconds = clock()-startClock;
+
+// -----------------------------------------------------------------------
+// Save the last evaluated iterate, which can differ from the best iterate.
+// -----------------------------------------------------------------------
+
+phiLast = phi;
+gradPhi = sqrt(dx(phiLast)^2+dy(phiLast)^2+zetaNormal^2);
+N1 = dx(phiLast)/gradPhi;
+N2 = dy(phiLast)/gradPhi;
+Heps = (phiLast < -eps) ? 0.0 :
+        ((phiLast > eps) ? 1.0 :
+        0.5*(1.0+phiLast/eps+sin(pi*phiLast/eps)/pi));
+Hf = etaErsatz+phaseScale*(1.0-Heps);
+Hp = etaErsatz+phaseScale*Heps;
+deltaEps = (abs(phiLast) <= eps) ?
+           (1.0/(2.0*eps))*(1.0+cos(pi*phiLast/eps)) : 0.0;
+SolveStatePair
+real meanpLast = int2d(Th,qforder=qOrder)(p)/domainArea;
+p = p-meanpLast;
+real meanpLastB = int2d(Th,qforder=qOrder)(pB)/domainArea;
+pB = pB-meanpLastB;
+uFinalMag = sqrt(u1^2+u2^2);
+
+{
+    ofstream lastFile("Last.dat");
+    lastFile.precision(16);
+    lastFile << "Variables=X,Y,phi,Hf,u1,u2,umag,p,obs_mask" << endl;
+    lastFile << "Zone N=" << Th.nv << ", E=" << Th.nt
+             << ", F=FEPOINT, ET=TRIANGLE" << endl;
+    for (int i=0; i<Th.nv; i++)
+    {
+        real xx = Th(i).x;
+        real yy = Th(i).y;
+        lastFile << xx << " " << yy << " "
+                 << phiLast(xx,yy) << " " << Hf(xx,yy) << " "
+                 << u1(xx,yy) << " " << u2(xx,yy) << " "
+                 << uFinalMag(xx,yy) << " " << p(xx,yy) << " "
+                 << obsMask(xx,yy) << endl;
+    }
+    for (int i=0; i<Th.nt; i++)
+        lastFile << Th[i][0]+1 << " " << Th[i][1]+1 << " "
+                 << Th[i][2]+1 << endl;
+}
+
+// -----------------------------------------------------------------------
+// Recompute and report the last iterate selected by the stated stopping rule.
+// The historical minimum is retained only as a diagnostic and is never used
+// to choose the manuscript reconstruction.
+// -----------------------------------------------------------------------
+
+phi = phiLast;
+if ((finalReinit == 1) && (phi[].min < 0.0) && (phi[].max > 0.0))
+{
+    distance(Th,phi,phiReinit[],distmax=distMax);
+    phi = phiReinit;
+                for (int fixedNode=0; fixedNode<phi[].n; fixedNode++)
+                    if (designMask[][fixedNode] < 0.5)
+                        phi[][fixedNode] = phiInitial[][fixedNode];
+}
+
+gradPhi = sqrt(dx(phi)^2+dy(phi)^2+zetaNormal^2);
+N1 = dx(phi)/gradPhi;
+N2 = dy(phi)/gradPhi;
+Heps = (phi < -eps) ? 0.0 :
+        ((phi > eps) ? 1.0 :
+        0.5*(1.0+phi/eps+sin(pi*phi/eps)/pi));
+Hf = etaErsatz+phaseScale*(1.0-Heps);
+Hp = etaErsatz+phaseScale*Heps;
+deltaEps = (abs(phi) <= eps) ?
+           (1.0/(2.0*eps))*(1.0+cos(pi*phi/eps)) : 0.0;
+SolveStatePair
+real meanpFinal = int2d(Th,qforder=qOrder)(p)/domainArea;
+p = p-meanpFinal;
+real meanpFinalB = int2d(Th,qforder=qOrder)(pB)/domainArea;
+pB = pB-meanpFinalB;
+uFinalMag = sqrt(u1^2+u2^2);
+velocityErrorMag = sqrt((u1-true1)^2+(u2-true2)^2);
+
+real finalDataRawA = 0.5*int2d(Th,qforder=qOrder)(obsMask*((u1-obs1)^2+(u2-obs2)^2));
+real finalDataRawB = 0.5*int2d(Th,qforder=qOrder)(obsMask*((uB1-obsB1)^2+(uB2-obsB2)^2));
+real finalDataRaw = finalDataRawA+finalDataRawB;
+real finalData = dataScale*finalDataRawA+dataScaleB*finalDataRawB;
+real finalPerimeter = int2d(Th,qforder=qOrder)(Dq*gq);
+real finalPerTerm = gammaPer*finalPerimeter;
+real finalTotal = finalData+finalPerTerm;
+real finalResidual = sqrt(2.0*finalDataRaw)/max(obsNorm,1.0e-14);
+real finalVelocityError = sqrt(int2d(Th,qforder=qOrder)((u1-true1)^2+(u2-true2)^2
+                                      +(uB1-trueB1)^2+(uB2-trueB2)^2))
+                        /max(sqrt(int2d(Th,qforder=qOrder)(true1^2+true2^2
+                                           +trueB1^2+trueB2^2)),1.0e-14);
+real finalPredictionError =
+    sqrt(int2d(Th,qforder=qOrder)((1.0-obsMask)*((u1-true1)^2+(u2-true2)^2
+                                  +(uB1-trueB1)^2+(uB2-trueB2)^2)))
+    /max(sqrt(int2d(Th,qforder=qOrder)((1.0-obsMask)*(true1^2+true2^2
+                                      +trueB1^2+trueB2^2))),1.0e-14);
+real finalPhaseMismatch = int2d(Th,qforder=qOrder)(membraneMask*abs(Hf-HfDag))
+                        /max(int2d(Th,qforder=qOrder)(membraneMask),1.0e-14);
+real finalEikonal = int2d(Th,qforder=qOrder)(designMask
+                    *abs(sqrt(dx(phi)^2+dy(phi)^2)-1.0))
+                    /max(int2d(Th,qforder=qOrder)(designMask),1.0e-14);
+
+truthBinary = (phiDag < 0.0) ? 1.0 : 0.0;
+recBinary = (phi < 0.0) ? 1.0 : 0.0;
+diffBinary = (abs(truthBinary-recBinary) > 0.5) ? 1.0 : 0.0;
+unionBinary = ((truthBinary+recBinary) > 0.5) ? 1.0 : 0.0;
+real symmetricDifference = int2d(Th,qforder=qOrder)(membraneMask*diffBinary)
+                         /max(int2d(Th,qforder=qOrder)(membraneMask*unionBinary),1.0e-14);
+// For a full-domain design, the complement of the membrane is the relevant
+// region in which spurious porous structures must be detected.
+real porousLeakOutside = int2d(Th,qforder=qOrder)((1.0-membraneMask)*(1.0-Hf))
+                       /max(int2d(Th,qforder=qOrder)(1.0-membraneMask),1.0e-14);
+
+real lenIn = int1d(Th,inflow)(1.0);
+real lenOut = int1d(Th,outflow)(1.0);
+real qInFinal = int1d(Th,inflow)(u1)/lenIn;
+real qOutFinal = int1d(Th,outflow)(u1)/lenOut;
+real pInFinal = int1d(Th,inflow)(p)/lenIn;
+real pOutFinal = int1d(Th,outflow)(p)/lenOut;
+real pressureDropFinal = pInFinal-pOutFinal;
+real resistanceFinal = pressureDropFinal/max(abs(qInFinal),1.0e-14);
+real resistanceError = abs(resistanceFinal-resistanceTruth)
+                     /max(abs(resistanceTruth),1.0e-14);
+real massBalanceError = abs(qInFinal-qOutFinal);
+
+// Manuscript field file: stopped-iterate reconstruction and its flow field.
+{
+    ofstream reconstructionFile("Reconstruction.dat");
+    reconstructionFile.precision(16);
+    reconstructionFile << "Variables=X,Y,phi,Hf,u1,u2,umag,p,velocity_error,obs_mask"
+                       << endl;
+    reconstructionFile << "Zone N=" << Th.nv << ", E=" << Th.nt
+                       << ", F=FEPOINT, ET=TRIANGLE" << endl;
+    for (int i=0; i<Th.nv; i++)
+    {
+        real xx = Th(i).x;
+        real yy = Th(i).y;
+        reconstructionFile << xx << " " << yy << " "
+                           << phi(xx,yy) << " " << Hf(xx,yy) << " "
+                           << u1(xx,yy) << " " << u2(xx,yy) << " "
+                           << uFinalMag(xx,yy) << " " << p(xx,yy) << " "
+                           << velocityErrorMag(xx,yy) << " "
+                           << obsMask(xx,yy) << endl;
+    }
+    for (int i=0; i<Th.nt; i++)
+        reconstructionFile << Th[i][0]+1 << " " << Th[i][1]+1 << " "
+                           << Th[i][2]+1 << endl;
+}
+
+if (writeVTK == 1)
+{
+    savevtk("inverse_final.vtu",Th,
+            phiDag,phiInitial,phi,HfDag,Hf,obsMask,designMask,membraneMask,
+            true1,true2,trueMag,trueP,obs1,obs2,obsMag,
+            uInit1,uInit2,uInitMag,u1,u2,uFinalMag,p,velocityErrorMag,
+            dataname="phi_true phi_initial phi_final Hf_true Hf_final obs_mask design_mask membrane_mask u1_true u2_true umag_true p_true u1_obs u2_obs umag_obs u1_initial u2_initial umag_initial u1_final u2_final umag_final p_final velocity_error");
+}
+
+// Optional dense samples for independent geometric post-processing.
+if (debugMetrics == 1)
+{
+    int nPlotX = 361;
+    int nPlotY = 121;
+    ofstream grid("field_samples.csv");
+    grid.precision(16);
+    grid << "x,y,phi_true,phi_initial,phi_final,Hf_true,Hf_final,obs_mask,"
+         << "design_mask,membrane_mask,u1_true,u2_true,p_true,umag_true,"
+         << "u1_obs,u2_obs,umag_obs,u1_initial,u2_initial,umag_initial,"
+         << "u1_final,u2_final,p_final,umag_final,velocity_error" << endl;
+    for (int j=0; j<nPlotY; j++)
+    {
+        real yy = y0+(y1-y0)*j/(nPlotY-1.0);
+        for (int i=0; i<nPlotX; i++)
+        {
+            real xx = x0+(x1-x0)*i/(nPlotX-1.0);
+            grid << xx << "," << yy << ","
+                 << phiDag(xx,yy) << "," << phiInitial(xx,yy) << ","
+                 << phi(xx,yy) << "," << HfDag(xx,yy) << ","
+                 << Hf(xx,yy) << "," << obsMask(xx,yy) << ","
+                 << designMask(xx,yy) << "," << membraneMask(xx,yy) << ","
+                 << true1(xx,yy) << "," << true2(xx,yy) << ","
+                 << trueP(xx,yy) << "," << trueMag(xx,yy) << ","
+                 << obs1(xx,yy) << "," << obs2(xx,yy) << ","
+                 << obsMag(xx,yy) << "," << uInit1(xx,yy) << ","
+                 << uInit2(xx,yy) << "," << uInitMag(xx,yy) << ","
+                 << u1(xx,yy) << "," << u2(xx,yy) << ","
+                 << p(xx,yy) << "," << uFinalMag(xx,yy) << ","
+                 << velocityErrorMag(xx,yy) << endl;
+        }
+    }
+}
+
+if (debugMetrics == 1)
+{
+    ofstream summary("summary.csv");
+    summary.precision(16);
+    summary << "case,observation_type,noise_requested,noise_effective,"
+            << "gamma_per,selected_iteration,best_iteration,iterations,data_misfit_raw,"
+            << "data_misfit_scaled,target_data_misfit_scaled,noise_floor_scaled,"
+            << "relative_target_residual,relative_model_discrepancy,"
+            << "perimeter_term,total_objective,"
+            << "normalized_objective,relative_observation_residual,"
+            << "relative_prediction_error,relative_truth_velocity_error,"
+            << "observation_fraction,phase_mismatch_design,"
+            << "symmetric_difference,porous_leakage_outside_membrane,"
+            << "reconstructed_perimeter,effective_resistance_true,"
+            << "effective_resistance_reconstructed,resistance_relative_error,"
+            << "mass_balance_error,mean_eikonal_error,elapsed_seconds,"
+            << "vertices,triangles,truth_vertices,truth_triangles,hmax,epsilon,"
+            << "stop_code"
+            << endl;
+    summary << caseName << "," << observationType << "," << noiseLevel << "," << effectiveNoise << ","
+            << gammaPer << "," << completedIterations-1 << ","
+            << bestIteration << "," << completedIterations << ","
+            << finalDataRaw << ","
+            << finalData << "," << targetData << "," << noiseFloor << ","
+            << relativeTargetResidual << "," << relativeModelDiscrepancy << ","
+            << finalPerTerm << ","
+            << finalTotal << "," << finalTotal/max(initialObjective,1.0e-30)
+            << "," << finalResidual << "," << finalPredictionError << ","
+            << finalVelocityError << "," << observationFraction << ","
+            << finalPhaseMismatch << "," << symmetricDifference << ","
+            << porousLeakOutside << "," << finalPerimeter << ","
+            << resistanceTruth << "," << resistanceFinal << ","
+            << resistanceError << "," << massBalanceError << ","
+            << finalEikonal << "," << elapsedSeconds << ","
+            << Th.nv << "," << Th.nt << "," << ThTruth.nv << ","
+             << ThTruth.nt << "," << hm << "," << eps << "," << stopCode << endl;
+}
+
+// Compact reviewer-facing checks.  These scalar values are inexpensive and
+// remain available even when the detailed debug output is disabled.
+{
+    ofstream metrics("Metrics.txt");
+    metrics.precision(16);
+    metrics << "case=" << caseName << endl;
+    metrics << "noiseRequested=" << noiseLevel << endl;
+    metrics << "noiseEffective=" << effectiveNoise << endl;
+    metrics << "observationFraction=" << observationFraction << endl;
+    metrics << "noiseFloorScaled=" << noiseFloor << endl;
+    metrics << "relativeTargetResidual=" << relativeTargetResidual << endl;
+    metrics << "selectedIteration=" << completedIterations-1 << endl;
+    metrics << "bestIteration=" << bestIteration << endl;
+    metrics << "evaluatedDesigns=" << completedIterations << endl;
+    metrics << "stopCode=" << stopCode << endl;
+    metrics << "relativeObservationResidual=" << finalResidual << endl;
+    metrics << "relativePredictionError=" << finalPredictionError << endl;
+    metrics << "relativeModelDiscrepancy=" << relativeModelDiscrepancy << endl;
+    metrics << "normalizedRegularizedObjective="
+            << finalTotal/max(initialObjective,1.0e-30) << endl;
+    metrics << "resistanceRelativeError=" << resistanceError << endl;
+    metrics << "massBalanceError=" << massBalanceError << endl;
+    metrics << "elapsedSeconds=" << elapsedSeconds << endl;
+    if (debugMetrics == 1)
+    {
+        metrics << "relativeTruthVelocityError=" << finalVelocityError << endl;
+        metrics << "phaseMismatchDesign=" << finalPhaseMismatch << endl;
+        metrics << "symmetricDifference=" << symmetricDifference << endl;
+        metrics << "porousLeakageOutsideMembrane=" << porousLeakOutside << endl;
+        metrics << "meanEikonalError=" << finalEikonal << endl;
+    }
+}
+
+{
+    ofstream params("Parameters.txt");
+    params.precision(16);
+    params << "case=" << caseName << endl;
+    params << "observation=" << observationType << endl;
+    params << "noiseLevel=" << noiseLevel << endl;
+    params << "effectiveNoise=" << effectiveNoise << endl;
+    params << "seed=" << seed << endl;
+    params << "fineNoiseScale=" << fineNoiseScale << endl;
+    params << "fineNoiseScaleB=" << fineNoiseScaleB << endl;
+    params << "projectedNoiseScale=" << projectedNoiseScale << endl;
+    params << "projectedNoiseScaleB=" << projectedNoiseScaleB << endl;
+    params << "numberOfLoadCases=2" << endl;
+    params << "boundaryBase=6*y*(1-y)" << endl;
+    params << "boundarySecond=6*y*(1-y)*(1+A*sin(2*pi*y))" << endl;
+    params << "fixedDesignSubspace="
+           << ((fullDesign == 1) ? "none_full_domain" : "nodal_outside_D") << endl;
+    params << "fullDesign=" << fullDesign << endl;
+    params << "pressureGauge=" << pressureGauge << endl;
+    params << "quadrature_order=" << qOrder << endl;
+    params << "coefficientRepresentation=pointwise_at_quadrature" << endl;
+    params << "state_discretization=Galerkin_MINI" << endl;
+    params << "sensitivity=discrete_adjoint_complete_BJS" << endl;
+    params << "excitationAmplitude=" << excitationAmplitude << endl;
+    params << "domain=[" << x0 << "," << x1 << "]x["
+           << y0 << "," << y1 << "]" << endl;
+    params << "membrane=[" << xm0 << "," << xm1 << "]x["
+           << y0 << "," << y1 << "]" << endl;
+    params << "observationGeometry=" << observationType << endl;
+    params << "fullObservation=" << fullObservation << endl;
+    params << "sideBands=" << sideBands << endl;
+    params << "includeTopBottom=" << includeTopBottom << endl;
+    params << "sideShift=" << sideShift << endl;
+    params << "sideWidth=" << sideWidth << endl;
+    params << "leftBand=[" << leftOuter << "," << leftInner << "]" << endl;
+    params << "rightBand=[" << rightInner << "," << rightOuter << "]" << endl;
+    params << "innerRectangle=[" << obsXa << "," << obsXb << "]x["
+           << obsY0 << "," << obsY1 << "]" << endl;
+    params << "obsTransition=" << obsTransition << endl;
+    params << "observationMeasure=" << observationMeasure << endl;
+    params << "observationFraction=" << observationFraction << endl;
+    params << "observationDesignOverlap=" << observationDesignOverlap << endl;
+    params << "initialChannels=5" << endl;
+    params << "trueDefects=2" << endl;
+    params << "nx=" << nx << endl;
+    params << "ny=" << ny << endl;
+    params << "nxTruth=" << nxTruth << endl;
+    params << "nyTruth=" << nyTruth << endl;
+    params << "sharedTruthInverseMesh=0" << endl;
+    params << "maximumUpdates=" << maxUpdates << endl;
+    params << "mu=" << mu << endl;
+    params << "K=" << kp << endl;
+    params << "alphaBJS=" << alphaBJS << endl;
+    params << "eta=" << etaErsatz << endl;
+    params << "epsilon=" << eps << endl;
+    params << "gammaPer=" << gammaPer << endl;
+    params << "normalizeData=" << normalizeData << endl;
+    params << "differentiateBJS=" << differentiateBJS << endl;
+    params << "dataScale=" << dataScale << endl;
+    params << "dataScaleB=" << dataScaleB << endl;
+    params << "dtOpt=" << dtOpt << endl;
+    params << "kappa=" << kappa << endl;
+    params << "tauRD=" << tauRD << endl;
+    params << "ellSens=" << ellSens << endl;
+    params << "maxMoveFrac=" << maxMoveFrac << endl;
+    params << "useLineSearch=" << useLineSearch << endl;
+    params << "maxBacktrack=" << maxBacktrack << endl;
+    params << "backtrackFactor=" << backtrackFactor << endl;
+    params << "objectiveTolerance=" << objectiveTolerance << endl;
+    params << "useDiscrepancy=" << useDiscrepancy << endl;
+    params << "useMeritStopping=" << useMeritStopping << endl;
+    params << "tolMerit=" << tolMerit << endl;
+    params << "discrepancyFactor=" << discrepancyFactor << endl;
+    params << "minIter=" << minIter << endl;
+    params << "designPad=" << designPad << endl;
+    params << "wallGuard=" << wallGuard << endl;
+    params << "reinitEvery=" << reinitEvery << endl;
+    params << "saveEvery=" << saveEvery << endl;
+    params << "plotEvery=" << plotEvery << endl;
+    params << "debugMetrics=" << debugMetrics << endl;
+    params << "writeVTK=" << writeVTK << endl;
+    params << "targetDataMisfit=" << targetData << endl;
+    params << "noiseFloorScaled=" << noiseFloor << endl;
+    params << "relativeTargetResidual=" << relativeTargetResidual << endl;
+    params << "relativeModelDiscrepancy=" << relativeModelDiscrepancy << endl;
+    params << "qInTruth=" << qInTruth << endl;
+    params << "qOutTruth=" << qOutTruth << endl;
+    params << "pressureDropTruth=" << pressureDropTruth << endl;
+    params << "resistanceTruth=" << resistanceTruth << endl;
+}
+
+cout << caseName << " complete: selected iteration = "
+     << completedIterations-1 << ", diagnostic best = " << bestIteration << endl;
+cout << "Requested/effective noise = " << noiseLevel << " / "
+     << effectiveNoise << endl;
+cout << "Final J/J0 = " << finalTotal/max(initialObjective,1.0e-30) << endl;
+cout << "Residual/target/model floors = " << finalResidual << " / "
+     << relativeTargetResidual << " / " << relativeModelDiscrepancy << endl;
+cout << "Unobserved-region prediction error = "
+     << finalPredictionError << endl;
+cout << "Velocity/phase/symmetric errors = " << finalVelocityError << " / "
+     << finalPhaseMismatch << " / " << symmetricDifference << endl;
+cout << "Resistance error/mass balance = " << resistanceError << " / "
+     << massBalanceError << endl;
+cout << "Elapsed seconds = " << elapsedSeconds << endl;
+cout << "Stop code = " << stopCode << endl;
+
+// Independent boundary/prior checks for the exported final design.
+real fixedDrift = 0.0;
+for (int i=0;i<phi[].n;i++)
+    if (designMask[][i]<0.5)
+        fixedDrift=max(fixedDrift,abs(phi[][i]-phiInitial[][i]));
+real fluxInA=int1d(Th,inflow)(u1);
+real fluxOutA=int1d(Th,outflow)(u1);
+real fluxInB=int1d(Th,inflow)(uB1);
+real fluxOutB=int1d(Th,outflow)(uB1);
+real wallTrace=sqrt(int1d(Th,wall)(u1^2+u2^2+uB1^2+uB2^2));
+real boundaryErrA=sqrt(int1d(Th,inflow,outflow)((u1-inletBase)^2+u2^2));
+real boundaryErrB=sqrt(int1d(Th,inflow)((uB1-inletSecond)^2+uB2^2)
+                         +int1d(Th,outflow)((uB1-inletBase)^2+uB2^2));
+{
+ ofstream checks("Validation.txt"); checks.precision(16);
+ checks << "boundary_profile=6*y*(1-y)" << endl;
+ checks << "fixed_node_drift=" << fixedDrift << endl;
+ checks << "observation_design_overlap=" << observationDesignOverlap << endl;
+ checks << "flux_in_A=" << fluxInA << endl;
+ checks << "flux_out_A=" << fluxOutA << endl;
+ checks << "flux_in_B=" << fluxInB << endl;
+ checks << "flux_out_B=" << fluxOutB << endl;
+ checks << "flux_imbalance_A=" << abs(fluxInA-fluxOutA) << endl;
+ checks << "flux_imbalance_B=" << abs(fluxInB-fluxOutB) << endl;
+ checks << "wall_trace_L2=" << wallTrace << endl;
+ checks << "boundary_interpolation_error_A=" << boundaryErrA << endl;
+ checks << "boundary_interpolation_error_B=" << boundaryErrB << endl;
+ checks << "max_state_free_row_residual=" << maxStateResidual << endl;
+ checks << "max_adjoint_free_row_residual=" << maxAdjointResidual << endl;
+ checks << "completed_updates=" << completedIterations-1 << endl;
+ checks << "final_data=" << finalData << endl;
+ checks << "final_perimeter=" << finalPerTerm << endl;
+ checks << "final_total=" << finalTotal << endl;
+ checks << "volume_constraint=0" << endl;
+}
+assert(fixedDrift<1.e-12);
+assert(abs(fluxInA-fluxOutA)<1.e-8);
+assert(abs(fluxInB-fluxOutB)<1.e-8);
+assert(wallTrace<1.e-8);
