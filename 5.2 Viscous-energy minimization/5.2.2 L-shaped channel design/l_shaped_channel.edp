@@ -1,0 +1,723 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.2.2: L-shaped channel design
+// Purpose: Form a connected channel from initially separated fluid regions.
+
+load "lapack"
+load "iovtk"
+load "distance"
+include "getARGV.idp"
+
+verbosity = 0;
+
+string captionName = "L-shaped2-eta-topology";
+
+// ================================================================
+// Boundary labels
+// ================================================================
+
+int inflow  = 44;
+int outflow = 22;
+int wall1   = 33;
+int wall2   = 55;
+int inter   = 11;
+
+// ================================================================
+// Geometry
+// ================================================================
+
+border left1(t=1.0,0.7)  {x=0; y=t; label=wall1;};
+border left2(t=0.7,0.5)  {x=0; y=t; label=inflow;};
+border left3(t=0.5,0.0)  {x=0; y=t; label=wall1;};
+
+border down1(t=0.0,0.5)  {x=t; y=0; label=wall2;};
+border down2(t=0.5,0.7)  {x=t; y=0; label=outflow;};
+border down3(t=0.7,1.0)  {x=t; y=0; label=wall2;};
+
+border w1(t=0.0,1.0)     {x=1.0; y=t; label=wall1;};
+border w2(t=1.0,0.0)     {x=t; y=1.0; label=wall1;};
+
+int nh = 5;
+
+mesh Th = buildmesh(
+      left1(3*nh)
+    + left2(2*nh)
+    + left3(5*nh)
+    + down1(3*nh)
+    + down2(2*nh)
+    + down3(5*nh)
+    + w1(10*nh)
+    + w2(10*nh)
+);
+
+// ================================================================
+// FE spaces
+// ================================================================
+
+fespace Vh(Th,[P1b,P1b]);
+fespace Qh(Th,P1);
+fespace Lh(Th,P1);
+
+Vh [u1,u2],[v1,v2];
+Qh p,q;
+
+Vh [y1,y2],[Q1,Q2];
+Qh r,s;
+
+Lh phi, phiOld, phiNew, phiReinit, phiFixed, psi;
+Lh N1, N2, nabla, sqrtnabla;
+Lh HfBase, Hf, Hp, deltaEps, deltaPhase, deltaPrime;
+Lh un, yn, ut1, ut2, yt1, yt2, utDotyt;
+Lh Hbjs1, Hbjs2;
+Lh G1, G2, G3, G;
+Lh GR, w;
+Lh hK = hTriangle;
+
+Lh su1, su2, sp;
+Lh sy1, sy2, sr;
+Lh umag, ymag;
+
+Lh chiDesign;
+
+real hm = hK[].max;
+
+// ================================================================
+// Physical and numerical parameters
+// ================================================================
+
+real mu       = 0.5;
+real kp       = 0.00005;
+real alphaBJS = 1.0;
+real eta      = 1.0e-3;
+
+func uIn1 = 6.0*2.2*(y-0.5)*(0.7-y)/(0.2*0.2);
+func uIn2 = 0.0;
+
+func uOut1 = 0.0;
+func uOut2 = -6.0*2.2*(x-0.5)*(0.7-x)/(0.2*0.2);
+
+real eps1 = 1.0e-8;
+real eps  = 1.0*hm;
+
+// ================================================================
+// Optimization parameters
+// ================================================================
+
+int  nIter       = getARGV("-nIter",450);
+real dtOpt       = 0.003;
+real kappa       = 0.002;
+real tauRD       = 5.0;
+real tauConnect  = 0.5;
+real ellSensFactor = 6.0;
+real ellSens     = ellSensFactor*hm;
+real maxMoveFactor = 0.025;
+real maxInterfaceMove = maxMoveFactor*eps;
+int  connectionSteps = 30;
+int  reinitEvery = 0;
+int  multiplierEvery = 5;
+real multiplierRelax = 0.10;
+real distMax     = sqrt(2.0);
+
+real tolJ     = 1.0e-4;
+
+// ================================================================
+// Volume constraint parameters
+// ================================================================
+
+real volFracTarget = 0.18;
+real weightEnergy  = 10.0;
+real weightConnect = 0.10;
+real lagrangeVol   = 0.0;
+real penaltyVol    = 5.0e5;
+
+real domainArea, Vtarget, VolFluid;
+
+// ================================================================
+// Initial level set
+// ================================================================
+
+// Negative values represent the fluid phase.  The initial fluid region is
+// the union of seven separated circular seeds.  Their centers form two
+// straight branches meeting at (0.4243,0.4243), with an included angle of
+// 134.988 degrees.  Consecutive zero level sets retain geometric gaps of
+// approximately 0.020, 0.040 and 0.024 on each branch.  Hence the initial
+// design is visibly bent but has seven genuine connected components.
+real c2x = 0.1570;
+real c2y = 0.5350;
+real c3x = 0.2911;
+real c3y = 0.4795;
+real c4x = 0.4243;
+real c4y = 0.4243;
+real c5x = 0.4795;
+real c5y = 0.2911;
+real c6x = 0.5350;
+real c6y = 0.1570;
+
+real r1 = 0.105;
+real r2 = 0.045;
+real r3 = 0.060;
+real r4 = 0.060;
+real r5 = 0.060;
+real r6 = 0.045;
+real r7 = 0.105;
+
+func phiC1 = sqrt(x*x          + (y-0.6000)^2) - r1;
+func phiC2 = sqrt((x-c2x)^2    + (y-c2y)^2)    - r2;
+func phiC3 = sqrt((x-c3x)^2    + (y-c3y)^2)    - r3;
+func phiC4 = sqrt((x-c4x)^2    + (y-c4y)^2)    - r4;
+func phiC5 = sqrt((x-c5x)^2    + (y-c5y)^2)    - r5;
+func phiC6 = sqrt((x-c6x)^2    + (y-c6y)^2)    - r6;
+func phiC7 = sqrt((x-0.6000)^2 + y*y)           - r7;
+
+func phi0 = min(min(min(phiC1,phiC2),min(phiC3,phiC4)),
+                min(min(phiC5,phiC6),phiC7));
+
+phi = phi0;
+
+// Fast marching converts the multi-circle field into a finite-element
+// signed-distance function before the first state solve.
+if ((phi[].min < 0.0) && (phi[].max > 0.0))
+{
+    distance(Th, phi, phiReinit[], distmax=distMax);
+    phi = phiReinit;
+}
+
+// Fix the level set only at the inlet and outlet.  The walls retain the
+// natural zero-flux condition so that the interior pipe may evolve.
+phiFixed = phi;
+
+chiDesign =
+    (((x < 0.04) && (y > 0.50) && (y < 0.70))
+  || ((y < 0.04) && (x > 0.50) && (x < 0.70)))
+    ? 0.0 : 1.0;
+
+// ================================================================
+// Macros
+// ================================================================
+
+macro strain(a1,a2,b1,b2) ( dx(a1)*dx(b1)
+                          + 0.5*(dy(a1)+dx(a2))*(dy(b1)+dx(b2))
+                          + dy(a2)*dy(b2) ) //
+
+macro Div(a1,a2) ( dx(a1)+dy(a2) ) //
+
+macro tang(a1,a2) ( -a1*N2 + a2*N1 ) //
+
+// ================================================================
+// Initial geometry initialization
+// ================================================================
+
+nabla     = dx(phi)^2 + dy(phi)^2;
+sqrtnabla = sqrt(nabla + eps1^2);
+N1        = dx(phi)/sqrtnabla;
+N2        = dy(phi)/sqrtnabla;
+
+HfBase = (phi < -eps) ? 1.0 :
+         ((phi > eps) ? 0.0 :
+         0.5*(1.0 - phi/eps - sin(pi*phi/eps)/pi));
+
+Hf = eta + (1.0-eta)*HfBase;
+Hp = eta + (1.0-eta)*(1.0-HfBase);
+
+deltaEps = (abs(phi) <= eps) ?
+           (1.0/(2.0*eps))*(1.0 + cos(pi*phi/eps)) : 0.0;
+
+// Derivative magnitude of either phase weight.  The BJS interface measure
+// below remains based on deltaEps and deltaPrime, as in the analysis.
+deltaPhase = (1.0-eta)*deltaEps;
+
+deltaPrime = (abs(phi) <= eps) ?
+             -(pi/(2.0*eps*eps))*sin(pi*phi/eps) : 0.0;
+
+domainArea = int2d(Th)(1.0);
+VolFluid  = int2d(Th)(Hf);
+Vtarget   = volFracTarget * domainArea;
+
+cout << "Initial fluid volume = " << VolFluid << endl;
+cout << "Prescribed fluid volume = " << Vtarget << endl;
+cout << "Ersatz phase floor eta = " << eta << endl;
+cout << "Initial mean eikonal error = "
+     << int2d(Th)(abs(sqrt(dx(phi)^2+dy(phi)^2)-1.0))/domainArea
+     << endl;
+
+// Start each optimization run with clean convergence histories.
+{
+    ofstream clearObj("ObjLSM01.txt");
+    ofstream clearVol("VorLSM01.txt");
+    ofstream clearObjFull("ObjFullLSM01.txt");
+    ofstream clearVolFull("VorFullLSM01.txt");
+    ofstream clearAug("ObjAugLSM01.txt");
+    ofstream clearMerit("ObjMeritLSM01.txt");
+}
+
+// ================================================================
+// Variational formulations
+// ================================================================
+
+problem StateStokesDarcy([u1,u2,p],[v1,v2,q]) =
+      int2d(Th)( Hf * 2.0*mu * strain(u1,u2,v1,v2) )
+    + int2d(Th)( Hp * (mu/kp) * (u1*v1 + u2*v2) )
+    - int2d(Th)( p*Div(v1,v2) + q*Div(u1,u2) )
+    + int2d(Th)( 1.0e-10 * p*q )
+    + int2d(Th)( deltaEps * sqrtnabla * (alphaBJS*mu/sqrt(kp))
+                 * tang(u1,u2) * tang(v1,v2) )
+    + on(inflow,  u1=uIn1,  u2=uIn2)
+    + on(outflow, u1=uOut1, u2=uOut2)
+    + on(wall1, wall2, u1=0, u2=0);
+
+problem Adjoint([y1,y2,r],[Q1,Q2,s]) =
+      int2d(Th)( Hf * 2.0*mu * strain(y1,y2,Q1,Q2) )
+    + int2d(Th)( Hp * (mu/kp) * (y1*Q1 + y2*Q2) )
+    - int2d(Th)( r*Div(Q1,Q2) + s*Div(y1,y2) )
+    + int2d(Th)( 1.0e-10 * r*s )
+    + int2d(Th)( deltaEps * sqrtnabla * (alphaBJS*mu/sqrt(kp))
+                 * tang(y1,y2) * tang(Q1,Q2) )
+    - int2d(Th)( Hf * 4.0*mu * strain(u1,u2,Q1,Q2) )
+    + on(inflow, outflow, wall1, wall2, y1=0, y2=0);
+
+problem LevelSetRD(phiNew,psi) =
+      int2d(Th)( phiNew*psi )
+    + int2d(Th)( dtOpt*kappa*tauRD*(dx(phiNew)*dx(psi) + dy(phiNew)*dy(psi)) )
+    - int2d(Th)( (phiOld - dtOpt*kappa*G)*psi )
+    + on(inflow, outflow, phiNew=phiFixed);
+
+problem SmoothSens(GR,w) =
+      int2d(Th)( ellSens^2*(dx(GR)*dx(w)+dy(GR)*dy(w)) + GR*w )
+    - int2d(Th)( G*w )
+    - int2d(Th)( Hbjs1*dx(w) + Hbjs2*dy(w) );
+
+// ================================================================
+// Optimization loop
+// ================================================================
+
+real Jprev   = 1.0e30;
+real Jcur    = 0.0;
+real Jenergy = 0.0;
+real Jvol    = 0.0;
+real Jaug    = 0.0;
+real Jmerit  = 0.0;
+real JmeritPrev = 1.0e30;
+real relMerit = 0.0;
+real relJ    = 0.0;
+real volErr  = 0.0;
+int completedIterations = 0;
+
+for (int iter = 0; iter < nIter; iter++)
+{
+    completedIterations = iter+1;
+    cout << "\n====================================================" << endl;
+    cout << "Iteration = " << iter+1 << endl;
+
+    // Continuation stage: first enlarge the separated circular seeds until
+    // their small gaps close; afterwards restore the physical objective and
+    // regularization so that the connected curved channel is straightened.
+    real currentEnergyWeight = (iter < connectionSteps)
+                               ? weightConnect : weightEnergy;
+    real currentTauRD = (iter < connectionSteps) ? tauConnect : tauRD;
+
+    nabla     = dx(phi)^2 + dy(phi)^2;
+    sqrtnabla = sqrt(nabla + eps1^2);
+    N1        = dx(phi)/sqrtnabla;
+    N2        = dy(phi)/sqrtnabla;
+
+    HfBase = (phi < -eps) ? 1.0 :
+             ((phi > eps) ? 0.0 :
+             0.5*(1.0 - phi/eps - sin(pi*phi/eps)/pi));
+
+    Hf = eta + (1.0-eta)*HfBase;
+    Hp = eta + (1.0-eta)*(1.0-HfBase);
+
+    deltaEps = (abs(phi) <= eps) ?
+               (1.0/(2.0*eps))*(1.0 + cos(pi*phi/eps)) : 0.0;
+
+    deltaPhase = (1.0-eta)*deltaEps;
+
+    deltaPrime = (abs(phi) <= eps) ?
+                 -(pi/(2.0*eps*eps))*sin(pi*phi/eps) : 0.0;
+
+    StateStokesDarcy;
+
+    real meanp = int2d(Th)(p)/int2d(Th)(1.0);
+    p = p - meanp;
+
+    Adjoint;
+
+    real meanr = int2d(Th)(r)/int2d(Th)(1.0);
+    r = r - meanr;
+
+    su1 = u1;
+    su2 = u2;
+    sp  = p;
+
+    sy1 = y1;
+    sy2 = y2;
+    sr  = r;
+
+    umag = sqrt(su1^2 + su2^2);
+    ymag = sqrt(sy1^2 + sy2^2);
+    if (iter+1 == 1
+        || iter+1 == 5
+        || iter+1 == 10
+        || iter+1 == 15
+        || iter+1 == 20
+        || (((iter+1) > 20) && (((iter+1) % 50) == 0)))
+    {
+        savevtk("Data"+(iter+1)+".vtk", Th,
+                phi, Hf, Hp,
+                su1, su2, umag, sp,
+                sy1, sy2, ymag, sr,
+                dataname="phi Hf Hp u1 u2 umag p y1 y2 ymag r");
+
+        ofstream datAll("Data"+(iter+1)+".dat");
+
+        datAll << "TITLE=\"Stokes Darcy topology data\"" << endl;
+        datAll << "VARIABLES=\"x\" \"y\" \"u1\" \"u2\" \"umag\" \"p\" "
+               << "\"y1\" \"y2\" \"ymag\" \"r\" \"phi\" \"Hf\" \"Hp\"" << endl;
+
+        datAll << "ZONE N=" << Th.nv
+               << ", E=" << Th.nt
+               << ", DATAPACKING=POINT, ZONETYPE=FETRIANGLE" << endl;
+
+        for (int i = 0; i < Th.nv; i++)
+        {
+            real xx = Th(i).x;
+            real yy = Th(i).y;
+
+            datAll << xx << " " << yy << " "
+                   << su1(xx,yy) << " "
+                   << su2(xx,yy) << " "
+                   << umag(xx,yy) << " "
+                   << sp(xx,yy) << " "
+                   << sy1(xx,yy) << " "
+                   << sy2(xx,yy) << " "
+                   << ymag(xx,yy) << " "
+                   << sr(xx,yy) << " "
+                   << phi(xx,yy) << " "
+                   << Hf(xx,yy) << " "
+                   << Hp(xx,yy) <<  endl;
+        }
+
+        for (int k = 0; k < Th.nt; k++)
+        {
+            datAll << Th[k][0] + 1 << " "
+                   << Th[k][1] + 1 << " "
+                   << Th[k][2] + 1 << endl;
+        }
+    }
+
+    VolFluid = int2d(Th)(Hf);
+    volErr   = VolFluid - Vtarget;
+
+    Jenergy = int2d(Th)( Hf * 2.0*mu * strain(u1,u2,u1,u2) );
+    Jvol    = lagrangeVol*volErr + 0.5*penaltyVol*volErr^2;
+    Jaug    = currentEnergyWeight*Jenergy + Jvol;
+    Jcur    = Jenergy;
+
+    // Save the complete manuscript histories at every iteration.  Jaug is the
+    // augmented objective used in the constrained formulation; Jenergy is
+    // retained separately as a physical diagnostic.  File output does not
+    // participate in the level-set update.
+    {
+        ofstream objAugFull("ObjAugLSM01.txt", append);
+        objAugFull << Jaug << endl;
+
+        ofstream objFull("ObjFullLSM01.txt", append);
+        objFull << Jenergy << endl;
+
+        ofstream volFull("VorFullLSM01.txt", append);
+        volFull << volErr << endl;
+    }
+
+    // After continuation, use the fixed-penalty merit from Eq. (4.20): the
+    // final energy scaling is fixed and the multiplier term is excluded.
+    if (iter >= connectionSteps)
+    {
+        Jmerit = weightEnergy*Jenergy
+                 + 0.5*penaltyVol*volErr^2;
+
+        if (iter == connectionSteps)
+            relMerit = 0.0;
+        else
+            relMerit = abs(Jmerit-JmeritPrev)/max(1.0,abs(JmeritPrev));
+
+        ofstream obj01("ObjLSM01.txt", append);
+        obj01 << Jenergy << endl;
+
+        ofstream obj02("VorLSM01.txt", append);
+        obj02 << volErr << endl;
+
+        ofstream obj04("ObjMeritLSM01.txt", append);
+        obj04 << Jmerit << endl;
+
+        JmeritPrev = Jmerit;
+    }
+
+    if (iter == 0)
+        relJ = 0.0;
+    else
+        relJ = abs(Jcur - Jprev)/(abs(Jprev) + 1.0e-14);
+
+    cout << "Jenergy     = " << Jenergy << endl;
+    cout << "Energy weight = " << currentEnergyWeight << endl;
+    cout << "Weighted J  = " << currentEnergyWeight*Jenergy << endl;
+    cout << "Augmented L = " << Jaug << endl;
+    cout << "Jvol        = " << Jvol << endl;
+    cout << "VolFluid    = " << VolFluid << endl;
+    cout << "Vol Error   = " << volErr << endl;
+    cout << "Multiplier  = " << lagrangeVol << endl;
+    cout << "RelJ        = " << relJ << endl;
+    if (iter >= connectionSteps)
+        cout << "Fixed merit = " << Jmerit
+             << ", relative merit change = " << relMerit << endl;
+
+    un = u1*N1 + u2*N2;
+    yn = y1*N1 + y2*N2;
+
+    ut1 = u1 - un*N1;
+    ut2 = u2 - un*N2;
+
+    yt1 = y1 - yn*N1;
+    yt2 = y2 - yn*N2;
+
+    utDotyt = ut1*yt1 + ut2*yt2;
+
+    // Discrete sensitivity of the Galerkin state and adjoint equations.
+    G1 = currentEnergyWeight
+         * ( -2.0*mu*strain(u1,u2,u1,u2)
+           + 2.0*mu*strain(u1,u2,y1,y2)
+           - (mu/kp)*(u1*y1 + u2*y2) )
+         * deltaPhase;
+
+    G2 = -currentEnergyWeight*(alphaBJS*mu/sqrt(kp))
+         * utDotyt * deltaPrime * sqrtnabla;
+
+    Hbjs1 = currentEnergyWeight*(alphaBJS*mu/sqrt(kp)) * deltaEps
+            * ( un*yt1 + yn*ut1 - utDotyt*N1 );
+
+    Hbjs2 = currentEnergyWeight*(alphaBJS*mu/sqrt(kp)) * deltaEps
+            * ( un*yt2 + yn*ut2 - utDotyt*N2 );
+
+    // The effective augmented-Lagrangian multiplier is
+    // lagrangeVol + penaltyVol*(VolFluid-Vtarget).
+    G = G1 + G2
+        - (lagrangeVol + penaltyVol*volErr)*deltaPhase;
+
+    G = chiDesign * G;
+
+    SmoothSens;
+
+    // Limit the normal displacement of the diffuse interface in one step.
+    // This prevents the initially separated circles from disappearing before
+    // the volume multiplier can drive their connection into a single pipe.
+    real Ginf = max(abs(GR[].min),abs(GR[].max));
+    real reactionMove = dtOpt*kappa*Ginf;
+    real sensitivityScale = 1.0;
+
+    if (reactionMove > maxInterfaceMove)
+        sensitivityScale = maxInterfaceMove/reactionMove;
+
+    G = sensitivityScale*chiDesign*GR;
+
+    cout << "Sensitivity scale = " << sensitivityScale
+         << ", predicted interface move = "
+         << min(reactionMove,maxInterfaceMove) << endl;
+
+    if (iter > connectionSteps + 20)
+    {
+        if (relMerit < tolJ)
+        {
+            cout << "Reached convergence tolerance." << endl;
+            break;
+        }
+    }
+
+    if (iter + 1 == nIter)
+    {
+        cout << "Reached maximum iteration." << endl;
+        break;
+    }
+
+    Jprev = Jcur;
+
+    phiOld = phi;
+
+    // LevelSetRD reads tauRD at solve time.  Use weak diffusion during the
+    // connection stage and restore its final value immediately afterwards.
+    real tauStored = tauRD;
+    tauRD = currentTauRD;
+
+    LevelSetRD;
+
+    tauRD = tauStored;
+
+    phi = phiNew;
+
+    // Periodic fast-marching reinitialization restores the signed-distance
+    // property without changing the zero level set.
+    if (reinitEvery > 0)
+    {
+        if (((iter+1) % reinitEvery) == 0)
+        {
+            if ((phi[].min < 0.0) && (phi[].max > 0.0))
+            {
+                distance(Th, phi, phiReinit[], distmax=distMax);
+                phi = phiReinit;
+
+                real eikonalErr =
+                    int2d(Th)(abs(sqrt(dx(phi)^2+dy(phi)^2)-1.0))
+                    /domainArea;
+                cout << "Mean eikonal error after reinitialization = "
+                     << eikonalErr << endl;
+            }
+            else
+                cout << "Warning: distance reinitialization skipped because "
+                     << "the zero level set is absent." << endl;
+        }
+    }
+
+    // Recompute the constraint after the level-set update and update the
+    // augmented-Lagrangian multiplier every few descent steps.
+    HfBase = (phi < -eps) ? 1.0 :
+             ((phi > eps) ? 0.0 :
+             0.5*(1.0 - phi/eps - sin(pi*phi/eps)/pi));
+
+    Hf = eta + (1.0-eta)*HfBase;
+
+    VolFluid = int2d(Th)(Hf);
+    volErr   = VolFluid - Vtarget;
+
+    if (multiplierEvery > 0)
+    {
+        if (((iter+1) % multiplierEvery) == 0)
+            lagrangeVol = lagrangeVol
+                          + multiplierRelax*penaltyVol*volErr;
+    }
+
+}
+
+// ================================================================
+// Final data saving with stopped current level set
+// ================================================================
+
+nabla     = dx(phi)^2 + dy(phi)^2;
+sqrtnabla = sqrt(nabla + eps1^2);
+N1        = dx(phi)/sqrtnabla;
+N2        = dy(phi)/sqrtnabla;
+
+HfBase = (phi < -eps) ? 1.0 :
+         ((phi > eps) ? 0.0 :
+         0.5*(1.0 - phi/eps - sin(pi*phi/eps)/pi));
+
+Hf = eta + (1.0-eta)*HfBase;
+Hp = eta + (1.0-eta)*(1.0-HfBase);
+
+deltaEps = (abs(phi) <= eps) ?
+           (1.0/(2.0*eps))*(1.0 + cos(pi*phi/eps)) : 0.0;
+
+deltaPhase = (1.0-eta)*deltaEps;
+
+deltaPrime = (abs(phi) <= eps) ?
+             -(pi/(2.0*eps*eps))*sin(pi*phi/eps) : 0.0;
+
+StateStokesDarcy;
+
+real meanpFinal = int2d(Th)(p)/int2d(Th)(1.0);
+p = p - meanpFinal;
+
+Adjoint;
+
+real meanrFinal = int2d(Th)(r)/int2d(Th)(1.0);
+r = r - meanrFinal;
+
+VolFluid = int2d(Th)(Hf);
+volErr   = VolFluid - Vtarget;
+
+Jenergy = int2d(Th)( Hf * 2.0*mu * strain(u1,u2,u1,u2) );
+Jvol    = lagrangeVol*volErr + 0.5*penaltyVol*volErr^2;
+Jaug    = weightEnergy*Jenergy + Jvol;
+Jcur    = Jenergy;
+
+su1 = u1;
+su2 = u2;
+sp  = p;
+
+sy1 = y1;
+sy2 = y2;
+sr  = r;
+
+umag = sqrt(su1^2 + su2^2);
+ymag = sqrt(sy1^2 + sy2^2);
+
+savevtk("DataFinal.vtk", Th,
+        phi, Hf, Hp,
+        su1, su2, umag, sp,
+        sy1, sy2, ymag, sr,
+        dataname="phi Hf Hp u1 u2 umag p y1 y2 ymag r");
+
+{
+    ofstream datFinal("DataFinal.dat");
+
+    datFinal << "TITLE=\"Final stopped Stokes Darcy topology data\"" << endl;
+    datFinal << "VARIABLES=\"x\" \"y\" \"u1\" \"u2\" \"umag\" \"p\" "
+             << "\"y1\" \"y2\" \"ymag\" \"r\" \"phi\" \"Hf\" \"Hp\"" << endl;
+
+    datFinal << "ZONE N=" << Th.nv
+             << ", E=" << Th.nt
+             << ", DATAPACKING=POINT, ZONETYPE=FETRIANGLE" << endl;
+
+    for (int i = 0; i < Th.nv; i++)
+    {
+        real xx = Th(i).x;
+        real yy = Th(i).y;
+
+        datFinal << xx << " " << yy << " "
+                 << su1(xx,yy) << " "
+                 << su2(xx,yy) << " "
+                 << umag(xx,yy) << " "
+                 << sp(xx,yy) << " "
+                 << sy1(xx,yy) << " "
+                 << sy2(xx,yy) << " "
+                 << ymag(xx,yy) << " "
+                 << sr(xx,yy) << " "
+                 << phi(xx,yy) << " "
+                 << Hf(xx,yy) << " "
+                 << Hp(xx,yy) << endl;
+    }
+
+    for (int k = 0; k < Th.nt; k++)
+    {
+        datFinal << Th[k][0] + 1 << " "
+                 << Th[k][1] + 1 << " "
+                 << Th[k][2] + 1 << endl;
+    }
+}
+
+cout << "\n================ Terminated ================\n" << endl;
+cout << "Final J      = " << Jcur << endl;
+cout << "Final Energy = " << Jenergy << endl;
+cout << "Final VolPen = " << Jvol << endl;
+cout << "Final Aug. L = " << Jaug << endl;
+cout << "Final Volume = " << VolFluid << endl;
+cout << "Final VolErr = " << volErr << endl;
+cout << "Final relJ   = " << relJ << endl;
+
+{
+    ofstream summary("RunSummary.txt");
+    summary.precision(16);
+    summary << "mesh_vertices " << Th.nv << endl;
+    summary << "mesh_triangles " << Th.nt << endl;
+    summary << "completed_iterations " << completedIterations << endl;
+    summary << "maximum_iterations " << nIter << endl;
+    summary << "mu " << mu << endl;
+    summary << "K " << kp << endl;
+    summary << "alpha " << alphaBJS << endl;
+    summary << "epsilon " << eps << endl;
+    summary << "eta " << eta << endl;
+    summary << "zeta " << eps1 << endl;
+    summary << "target_volume " << Vtarget << endl;
+    summary << "final_volume " << VolFluid << endl;
+    summary << "final_volume_residual " << volErr << endl;
+    summary << "final_viscous_energy " << Jenergy << endl;
+    summary << "final_augmented_value " << Jaug << endl;
+    summary << "final_relative_merit_change " << relMerit << endl;
+}
+

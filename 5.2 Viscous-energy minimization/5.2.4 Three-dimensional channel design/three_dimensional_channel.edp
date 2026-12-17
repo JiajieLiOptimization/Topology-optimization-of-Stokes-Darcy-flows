@@ -1,0 +1,387 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.2.4: Three-dimensional channel design
+// Purpose: Optimize a four-port channel under a fluid-volume constraint.
+
+load "msh3"
+load "distance"
+load "iovtk"
+load "MUMPS_seq"
+include "getARGV.idp"
+verbosity=0;
+DefaultSolver=getARGV("-solver","MUMPS");
+int N=30, nIter=getARGV("-iter",30);
+string meshFile=getARGV("-mesh","cube_N30.mesh");
+real coreRadius=getARGV("-core",0.09);
+// All four ports share the same radius.
+real outletRadius=getARGV("-rout",0.12), inletRadius=outletRadius;
+bool enforceConnected=getARGV("-connectivity",0)!=0;
+assert(inletRadius>0. && outletRadius>0.);
+if(enforceConnected)assert(inletRadius>coreRadius && outletRadius>coreRadius);
+int startIter=getARGV("-start",0);
+string tag=getARGV("-tag","permeability_case");
+int[int] vtkOrder=[1,1,1];
+real[int] levelSetIso=[0.];
+real mu=1., Kperm=getARGV("-K",1e-5), alpha=1.;
+// Keep the diffuse model fixed when refining the mesh.
+real eta=1.0e-8, zeta=1.e-4, eps=getARGV("-eps",0.05);
+real target=getARGV("-volume",0.10), rho=getARGV("-rho",200.);
+real multiplierRelax=getARGV("-lambdaRelax",0.25);
+int multiplierEvery=getARGV("-lambdaEvery",1);
+real tau=getARGV("-tau",0.30), ell=getARGV("-ell",0.30);
+real step=getARGV("-step",0.03), maxMove=0.20*eps;
+int reinitEvery=getARGV("-reinit",50);
+real lambdaVol=getARGV("-lambda",0.), Jref=1., J=0., V=0., reg=0., E=0.;
+mesh3 Th=readmesh3(meshFile);
+fespace Xh(Th,[P1b,P1b,P1b,P1]);
+fespace Wh(Th,P1);
+fespace Zh(Th,P0);
+Zh gPhi,nxPhi,nyPhi,nzPhi;
+Xh [u1,u2,u3,p],[v1,v2,v3,q],[y1,y2,y3,r];
+Xh [d1,d2,d3,dp],[us1,us2,us3,ps];
+Wh phi,phiInitial,phiOld,phiSD,deltaPhi,psi,mask;
+Wh inletA=max(0.,1.-((y-0.25)^2+(z-0.35)^2)/inletRadius^2);
+Wh inletB=max(0.,1.-((y-0.75)^2+(z-0.65)^2)/inletRadius^2);
+Wh outletA=max(0.,1.-((y-0.25)^2+(z-0.35)^2)/outletRadius^2);
+Wh outletB=max(0.,1.-((y-0.75)^2+(z-0.65)^2)/outletRadius^2);
+real QinA=int2d(Th,4)(inletA),QinB=int2d(Th,4)(inletB);
+real Qin=QinA+QinB, Qa=int2d(Th,2)(outletA), Qb=int2d(Th,2)(outletB);
+assert(QinA>0 && QinB>0 && Qa>0 && Qb>0);
+// Each inlet and each outlet carries Qin/2 in discrete boundary quadrature.
+// Positive x velocity enters at x=0 and leaves at x=1; signed flux sums to zero.
+[d1,d2,d3,dp]=[(1.-x)*(0.5*Qin/QinA*inletA+0.5*Qin/QinB*inletB)
+                     +x*(0.5*Qin/Qa*outletA+0.5*Qin/Qb*outletB),0.,0.,0.];
+// A connected branched network. No interior corridor is fixed.
+// The initial double-Y seed joins all four ports. Topology changes remain possible,
+// but this example must not be claimed to demonstrate one without an audit.
+func real capsule(real ax,real ay,real az,real bx,real by,real bz,real rad) {
+ real t=((x-ax)*(bx-ax)+(y-ay)*(by-ay)+(z-az)*(bz-az))/((bx-ax)^2+(by-ay)^2+(bz-az)^2);
+ t=max(0.,min(1.,t));return sqrt((x-ax-t*(bx-ax))^2+(y-ay-t*(by-ay))^2+(z-az-t*(bz-az))^2)-rad;
+}
+// Modestly bent connected seed, not a prescribed final optimized geometry.
+// Straight normal collars avoid oversized oblique openings on the cube faces.
+phi=min(capsule(0.,.25,.35,.18,.25,.35,inletRadius),
+         capsule(0.,.75,.65,.18,.75,.65,inletRadius));
+phi=min(phi,capsule(.18,.25,.35,.43,.5,.5,inletRadius));
+phi=min(phi,capsule(.18,.75,.65,.43,.5,.5,inletRadius));
+phi=min(phi,capsule(.43,.5,.5,.57,.5,.5,inletRadius));
+phi=min(phi,capsule(.57,.5,.5,.85,.25,.35,outletRadius));
+phi=min(phi,capsule(.57,.5,.5,.85,.75,.65,outletRadius));
+phi=min(phi,capsule(.85,.25,.35,1.,.25,.35,outletRadius));
+phi=min(phi,capsule(.85,.75,.65,1.,.75,.65,outletRadius));
+distance(Th,phi,phiSD[],distmax=sqrt(3.));
+phi=phiSD; phiInitial=phi;
+{ofstream config(tag+"_config.txt");
+ config<<"inlet_radius "<<inletRadius<<endl<<"outlet_radius "<<outletRadius<<endl
+ <<"inlet_count 2"<<endl<<"outlet_count 2"<<endl
+ <<"permeability "<<Kperm<<endl<<"mu "<<mu<<endl<<"alpha "<<alpha<<endl
+ <<"eta "<<eta<<endl<<"zeta "<<zeta<<endl<<"objective viscous_only"<<endl
+ <<"volume_target "<<target<<endl<<"core_radius "<<coreRadius<<endl
+ <<"smoothing_length "<<ell<<endl<<"diffusion_weight "<<tau<<endl
+ <<"penalty "<<rho<<endl<<"initial_multiplier "<<lambdaVol<<endl
+ <<"mesh_file "<<meshFile<<endl<<"mesh_reference_N "<<N<<endl
+ <<"diffuse_width "<<eps<<endl
+ <<"width_check "<<enforceConnected<<endl
+ <<"multiplier_relax "<<multiplierRelax<<endl<<"multiplier_every "<<multiplierEvery<<endl;}
+string restart=getARGV("-restart","");
+if(restart!="") {
+ // Restart files list values at mesh vertices; mixed/Wh DOF order is not assumed.
+ Wh indexMap;for(int k=0;k<indexMap[].n;k++) indexMap[][k]=k;
+ ifstream input(restart);
+ for(int k=0;k<Th.nv;k++) {real val;input>>val;
+  int idx=indexMap(Th(k).x,Th(k).y,Th(k).z)+.5;phi[][idx]=val;}
+}
+mask=16*x*(1.-x)*y*(1.-y)*z*(1.-z);
+Wh trunkMask=mask*exp(-((x-.25)/.20)^2), redistribution;
+// Trial search mode centered on the independently measured narrow branch.
+// This changes a candidate direction only; it does not fix fluid anywhere.
+real repairX=getARGV("-repairX",.79),repairY=getARGV("-repairY",.33),repairZ=getARGV("-repairZ",.42);
+Wh repairMask=mask*exp(-((x-repairX)^2+(y-repairY)^2+(z-repairZ)^2)/.20^2);
+// Connectivity is tested on an eroded signed-distance core, not on a
+// one-vertex thread. This is an explicit additional discrete design constraint.
+Wh coreDistance;
+int[int] parent(Th.nv), active(Th.nv), inFlag(Th.nv), inBFlag(Th.nv), aFlag(Th.nv), bFlag(Th.nv);
+bool connected=false;
+macro CheckConnectivity {
+ connected=true;
+ if(enforceConnected) {
+  distance(Th,phi,coreDistance[],distmax=sqrt(3.));
+  for(int k=0;k<Th.nv;k++) {
+   parent[k]=k;inFlag[k]=0;inBFlag[k]=0;aFlag[k]=0;bFlag[k]=0;
+   active[k]=(coreDistance(Th(k).x,Th(k).y,Th(k).z)<-coreRadius);
+  }
+  for(int k=0;k<Th.nt;k++) {
+   int first=-1;
+   for(int j=0;j<4;j++) {
+    int a=Th[k][j];if(!active[a])continue;
+    while(parent[a]!=a) {parent[a]=parent[parent[a]];a=parent[a];}
+    if(first<0)first=a;
+    else {int b=first;while(parent[b]!=b)b=parent[b];parent[a]=b;first=b;}
+   }
+  }
+  for(int k=0;k<Th.nv;k++) if(active[k]) {
+   int a=k;while(parent[a]!=a) {parent[a]=parent[parent[a]];a=parent[a];}
+   if(Th(k).x<1.e-8 && Th(k).y<.5)inFlag[a]=1;
+   if(Th(k).x<1.e-8 && Th(k).y>=.5)inBFlag[a]=1;
+   if(Th(k).x>1.-1.e-8 && Th(k).y<.5)aFlag[a]=1;
+   if(Th(k).x>1.-1.e-8 && Th(k).y>=.5)bFlag[a]=1;
+  }
+  connected=false;for(int k=0;k<Th.nv;k++) if(inFlag[k]*inBFlag[k]*aFlag[k]*bFlag[k]==1)connected=true;
+ }
+} //
+CheckConnectivity;
+if(enforceConnected)cout<<"Initial eroded-core connectivity="<<connected<<" coreRadius="<<coreRadius<<endl;
+else cout<<"Width/connectivity rejection disabled; geometry diagnostics do not constrain the solve."<<endl;
+assert(connected);
+macro HF(s) (eta+(1.-eta)*(s<=-eps?1.:(s>=eps?0.:.5*(1.-s/eps-sin(pi*s/eps)/pi)))) //
+macro HP(s) (1.+eta-HF(s)) //
+macro DD(s) (abs(s)>=eps?0.:(1.+cos(pi*s/eps))/(2.*eps)) //
+macro DDP(s) (abs(s)>=eps?0.:-pi*sin(pi*s/eps)/(2.*eps^2)) //
+// grad(P1) is exactly P0: caching geometry introduces no quadrature approximation.
+macro GG(s) gPhi //
+macro NX(s) nxPhi //
+macro NY(s) nyPhi //
+macro NZ(s) nzPhi //
+macro ND(s,a,b,c) (NX(s)*a+NY(s)*b+NZ(s)*c) //
+macro PX(s,a,b,c) (a-NX(s)*ND(s,a,b,c)) //
+macro PY(s,a,b,c) (b-NY(s)*ND(s,a,b,c)) //
+macro PZ(s,a,b,c) (c-NZ(s)*ND(s,a,b,c)) //
+macro EE(a,b,c,v,w,t) (dx(a)*dx(v)+dy(b)*dy(w)+dz(c)*dz(t)+.5*((dy(a)+dx(b))*(dy(v)+dx(w))+(dz(a)+dx(c))*(dz(v)+dx(t))+(dz(b)+dy(c))*(dz(w)+dy(t)))) //
+macro AV(a,b,c,pp,v,w,t,qq) (2.*mu*HF(phi)*EE(a,b,c,v,w,t)+(mu/Kperm)*HP(phi)*(a*v+b*w+c*t)-pp*(dx(v)+dy(w)+dz(t))-qq*(dx(a)+dy(b)+dz(c))+(alpha*mu/sqrt(Kperm))*DD(phi)*GG(phi)*(PX(phi,a,b,c)*PX(phi,v,w,t)+PY(phi,a,b,c)*PY(phi,v,w,t)+PZ(phi,a,b,c)*PZ(phi,v,w,t))) //
+varf Full([u1,u2,u3,p],[v1,v2,v3,q])=int3d(Th,qforder=5)(AV(u1,u2,u3,p,v1,v2,v3,q));
+varf Fixed([u1,u2,u3,p],[v1,v2,v3,q])=int3d(Th,qforder=5)(AV(u1,u2,u3,p,v1,v2,v3,q))+on(1,2,3,4,5,6,u1=0,u2=0,u3=0);
+varf Boundary([u1,u2,u3,p],[v1,v2,v3,q])=on(1,2,3,4,5,6,u1=1,u2=1,u3=1);
+varf Mean([u1,u2,u3,p],[v1,v2,v3,q])=int3d(Th)(q);
+// Trial names differ from the known state in the linear adjoint load.
+varf AdjRhs([d1,d2,d3,dp],[v1,v2,v3,q])=int3d(Th,qforder=5)(4.*mu*HF(phi)*EE(u1,u2,u3,v1,v2,v3));
+real[int] bd=Boundary(0,Xh,tgv=-1), cv=Mean(0,Xh), rhs(Xh.ndof);
+real[int] meanAll=cv;
+// A point pressure gauge avoids a dense mean-constraint row in 3D.
+// With compatible boundary flux, the omitted constant-pressure equation
+// is redundant. After solving, pressure is shifted to zero mean.
+int pressurePin=-1;
+for(int k=0;k<cv.n;k++) if(cv[k]>0. && pressurePin<0) pressurePin=k;
+cv=0.;cv[pressurePin]=1.;
+real[int] rhsAug(Xh.ndof+1), solAug(Xh.ndof+1), zero(1), gauge(1);
+zero=0.; matrix AA;
+// Exact static condensation of the three element-interior MINI unknowns.
+// The retained variables are vertex velocities, pressures and the gauge.
+bool condensed=getARGV("-condense",1)!=0;
+Xh [num1,num2,num3,nump];
+for(int k=0;k<Xh.ndof;k++)num1[][k]=k;
+int[int] isBubble(Xh.ndof), bubbleMap(Xh.ndof);isBubble=1;bubbleMap=-1;
+for(int k=0;k<Th.nv;k++) {
+ real xx=Th(k).x,yy=Th(k).y,zz=Th(k).z;
+ isBubble[int(num1(xx,yy,zz)+.5)]=0;isBubble[int(num2(xx,yy,zz)+.5)]=0;
+ isBubble[int(num3(xx,yy,zz)+.5)]=0;isBubble[int(nump(xx,yy,zz)+.5)]=0;
+}
+int nb=isBubble.sum,nc=Xh.ndof+1-nb;assert(nb==3*Th.nt);
+int[int] br(nb),bc(nb),vr(nc),vcidx(nc);real[int] bone(nb),vone(nc);bone=1.;vone=1.;
+int ib=0,iv=0;
+for(int k=0;k<Xh.ndof;k++) if(isBubble[k]) {br[ib]=ib;bc[ib]=k;bubbleMap[k]=ib;ib++;}
+ else {vr[iv]=iv;vcidx[iv]=k;iv++;}
+vr[iv]=iv;vcidx[iv]=Xh.ndof;
+matrix RB=[br,bc,bone],RV=[vr,vcidx,vone];RB.resize(nb,Xh.ndof+1);RV.resize(nc,Xh.ndof+1);
+int[int] localB(3*Th.nt),bi(9*Th.nt),bj(9*Th.nt);real[int] binvValues(9*Th.nt);
+for(int k=0;k<Th.nt;k++) {
+ int j=0;for(int l=0;l<Xh.ndofK;l++)if(isBubble[Xh(k,l)]) {localB[3*k+j]=bubbleMap[Xh(k,l)];j++;}
+ assert(j==3);
+ for(int a=0;a<3;a++)for(int b=0;b<3;b++) {int t=9*k+3*a+b;bi[t]=localB[3*k+a];bj[t]=localB[3*k+b];}
+}
+matrix Schur,Binv,TR;
+macro FactorSystem {
+ if(condensed) {
+  matrix RBA=RB*AA,RVA=RV*AA;
+  matrix BB=RBA*RB',CC=RVA*RB';
+  for(int k=0;k<Th.nt;k++) {
+   int a=localB[3*k],b=localB[3*k+1],c=localB[3*k+2];
+   real d00=BB(a,a),d01=BB(a,b),d02=BB(a,c),d11=BB(b,b),d12=BB(b,c),d22=BB(c,c);
+   real det=d00*(d11*d22-d12*d12)-d01*(d01*d22-d12*d02)+d02*(d01*d12-d11*d02);
+   assert(det>0.);
+   binvValues[9*k]=(d11*d22-d12*d12)/det;
+   binvValues[9*k+1]=(d02*d12-d01*d22)/det;
+   binvValues[9*k+2]=(d01*d12-d02*d11)/det;
+   binvValues[9*k+3]=binvValues[9*k+1];binvValues[9*k+4]=(d00*d22-d02*d02)/det;
+   binvValues[9*k+5]=(d01*d02-d00*d12)/det;
+   binvValues[9*k+6]=binvValues[9*k+2];binvValues[9*k+7]=binvValues[9*k+5];
+   binvValues[9*k+8]=(d00*d11-d01*d01)/det;
+  }
+  Binv=[bi,bj,binvValues];TR=CC*Binv;
+  Schur=RVA*RV';matrix correction=TR*CC';Schur=Schur-correction;
+  set(Schur,solver=sparsesolver);
+ } else set(AA,solver=sparsesolver);
+} //
+macro SolveSystem {
+ if(condensed) {
+  real[int] bb=RB*rhsAug, vv=RV*rhsAug, tmp=TR*bb;vv-=tmp;
+  real[int] solV=Schur^-1*vv,solB=Binv*bb,tail=TR'*solV;solB-=tail;
+  solAug=RV'*solV;real[int] add=RB'*solB;solAug+=add;
+ } else solAug=AA^-1*rhsAug;
+} //
+real residual=0.;
+macro StateSolve {
+ gPhi=sqrt(dx(phi)^2+dy(phi)^2+dz(phi)^2+zeta^2);
+ nxPhi=dx(phi)/gPhi;nyPhi=dy(phi)/gPhi;nzPhi=dz(phi)/gPhi;
+ matrix A0=Full(Xh,Xh);
+ rhs=A0*d1[]; rhs=-rhs;
+ for(int k=0;k<rhs.n;k++) if(bd[k]>.5) rhs[k]=0.;
+ int[int] rows,cols;real[int] entries;[rows,cols,entries]=A0;
+ for(int k=0;k<entries.n;k++) if(bd[rows[k]]>.5 || bd[cols[k]]>.5)
+  entries[k]=(rows[k]==cols[k] && bd[rows[k]]>.5?1.:0.);
+ matrix A=[rows,cols,entries];
+ AA=[[A,cv],[cv',0.]];
+ rhsAug=[rhs,zero]; FactorSystem;
+ SolveSystem;
+ real[int] rr=AA*solAug; rr-=rhsAug;
+ residual=rr.l2/max(1.,rhsAug.l2);
+ [u1[],gauge]=solAug; u1[]+=d1[];
+ real pm=int3d(Th)(p);
+ for(int k=0;k<meanAll.n;k++) if(meanAll[k]>0.) u1[][k]-=pm;
+ J=int3d(Th,qforder=5)(2.*mu*HF(phi)*EE(u1,u2,u3,u1,u2,u3));
+ V=int3d(Th,qforder=5)(HF(phi));
+ reg=.5*tau*int3d(Th)(dx(phi)^2+dy(phi)^2+dz(phi)^2);
+ E=J/Jref+lambdaVol*(V/target-1.)+.5*rho*(V/target-1.)^2+reg;
+} //
+// Exact derivative of regularized n=grad(phi)/sqrt(|grad(phi)|^2+zeta^2).
+macro GD(h) (NX(phi)*dx(h)+NY(phi)*dy(h)+NZ(phi)*dz(h)) //
+macro MX(h) ((dx(h)-NX(phi)*GD(h))/GG(phi)) //
+macro MY(h) ((dy(h)-NY(phi)*GD(h))/GG(phi)) //
+macro MZ(h) ((dz(h)-NZ(phi)*GD(h))/GG(phi)) //
+macro MD(h,a,b,c) (MX(h)*a+MY(h)*b+MZ(h)*c) //
+macro DPX(h,a,b,c) (-MX(h)*ND(phi,a,b,c)-NX(phi)*MD(h,a,b,c)) //
+macro DPY(h,a,b,c) (-MY(h)*ND(phi,a,b,c)-NY(phi)*MD(h,a,b,c)) //
+macro DPZ(h,a,b,c) (-MZ(h)*ND(phi,a,b,c)-NZ(phi)*MD(h,a,b,c)) //
+macro TUY(h) (PX(phi,u1,u2,u3)*PX(phi,y1,y2,y3)+PY(phi,u1,u2,u3)*PY(phi,y1,y2,y3)+PZ(phi,u1,u2,u3)*PZ(phi,y1,y2,y3)) //
+macro DPROJ(h) (DPX(h,u1,u2,u3)*PX(phi,y1,y2,y3)+DPY(h,u1,u2,u3)*PY(phi,y1,y2,y3)+DPZ(h,u1,u2,u3)*PZ(phi,y1,y2,y3)+PX(phi,u1,u2,u3)*DPX(h,y1,y2,y3)+PY(phi,u1,u2,u3)*DPY(h,y1,y2,y3)+PZ(phi,u1,u2,u3)*DPZ(h,y1,y2,y3)) //
+macro DJ(h) ((1.-eta)*DD(phi)*h*(-2.*mu*EE(u1,u2,u3,u1,u2,u3)+2.*mu*EE(u1,u2,u3,y1,y2,y3)-(mu/Kperm)*(u1*y1+u2*y2+u3*y3))-(alpha*mu/sqrt(Kperm))*((DDP(phi)*h*GG(phi)+DD(phi)*GD(h))*TUY(h)+DD(phi)*GG(phi)*DPROJ(h))) //
+varf Derivative(deltaPhi,psi)=int3d(Th,qforder=5)(DJ(psi)/Jref-(lambdaVol+rho*(V/target-1.))*(1.-eta)/target*DD(phi)*psi)+int3d(Th)(tau*(dx(phi)*dx(psi)+dy(phi)*dy(psi)+dz(phi)*dz(psi)));
+varf Metric(deltaPhi,psi)=int3d(Th)(deltaPhi*psi+(ell^2+step*tau)*(dx(deltaPhi)*dx(psi)+dy(deltaPhi)*dy(psi)+dz(deltaPhi)*dz(psi)))+on(1,2,3,4,5,6,deltaPhi=0);
+varf ScalarBoundary(deltaPhi,psi)=on(1,2,3,4,5,6,deltaPhi=1);
+varf VolumeDerivative(deltaPhi,psi)=int3d(Th,qforder=5)(-(1.-eta)/target*DD(phi)*psi);
+real[int] sb=ScalarBoundary(0,Wh,tgv=-1);
+matrix MM=Metric(Wh,Wh,tgv=-2); set(MM,solver=sparsesolver);
+ofstream hist(tag+"_history.csv");
+hist.precision(15);
+hist<<"iteration,J,VolFluid,volume_residual,augmented,merit,lambda,step_fraction,reinitialized,linear_residual"<<endl;
+StateSolve; Jref=getARGV("-Jref",J); E=J/Jref+lambdaVol*(V/target-1.)+.5*rho*(V/target-1.)^2+reg;
+cout<<"vertices="<<Th.nv<<" tetrahedra="<<Th.nt
+    <<" mixed_dofs="<<Xh.ndof<<" flux="<<Qin<<" J0="<<J<<" V0="<<V<<endl;
+hist<<startIter<<","<<J<<","<<V<<","<<V/target-1.<<","<<E<<","<<J/Jref+.5*rho*(V/target-1.)^2+reg<<","<<lambdaVol<<",0,0,"<<residual<<endl;
+hist.flush;
+savevtk(tag+"_initial.vtu",Th,phi,[u1,u2,u3],p,order=vtkOrder,dataname="phi velocity pressure");
+// Vertex/tetrahedron files allow independent topology checks and isosurfaces.
+{ofstream meshout(tag+"_mesh.txt"); meshout<<Th.nv<<" "<<Th.nt<<endl;
+ for(int k=0;k<Th.nv;k++) meshout<<Th(k).x<<" "<<Th(k).y<<" "<<Th(k).z<<endl;
+ for(int k=0;k<Th.nt;k++) meshout<<Th[k][0]<<" "<<Th[k][1]<<" "<<Th[k][2]<<" "<<Th[k][3]<<endl;}
+{ofstream f(tag+"_initial_phi.txt");for(int k=0;k<Th.nv;k++) f<<phi(Th(k).x,Th(k).y,Th(k).z)<<endl;}
+if(getARGV("-test",0)==1) {
+ rhs=AdjRhs(0,Xh);for(int k=0;k<rhs.n;k++) if(bd[k]>.5) rhs[k]=0.;
+ rhsAug=[rhs,zero];SolveSystem;[y1[],gauge]=solAug;
+ Wh hh=sin(pi*x)*sin(pi*y)*sin(pi*z)*(1.+.3*cos(2.*pi*y));
+ real deriv=int3d(Th,qforder=5)(DJ(hh)), baseJ=J, previous=0.;
+ phiOld=phi;ofstream tf(tag+"_taylor.txt");tf.precision(15);
+ tf<<"h R0 R1 rate"<<endl;
+ for(int k=0;k<8;k++) {
+  real hhstep=.004*pow(.5,k);phi=phiOld+hhstep*hh;StateSolve;
+  real R0=abs(J-baseJ),R1=abs(J-baseJ-hhstep*deriv);
+  tf<<hhstep<<" "<<R0<<" "<<R1<<" "<<(k?log(previous/R1)/log(2.):0.)<<endl;previous=R1;
+ }
+ cout<<"Taylor derivative="<<deriv<<"; results in "<<tag<<"_taylor.txt"<<endl;
+ exit(0);
+}
+int completed=startIter;
+for(int it=startIter+1;it<=startIter+nIter;it++) {
+ rhs=AdjRhs(0,Xh);
+ for(int k=0;k<rhs.n;k++) if(bd[k]>.5) rhs[k]=0.;
+ rhsAug=[rhs,zero]; SolveSystem; [y1[],gauge]=solAug;
+ real[int] grad=Derivative(0,Wh), dc=VolumeDerivative(0,Wh), descent(Wh.ndof), vc(Wh.ndof);
+ for(int k=0;k<grad.n;k++) if(sb[k]>.5) {grad[k]=0.;dc[k]=0.;}
+ descent=MM^-1*grad; vc=MM^-1*dc;
+ // Positive rank-one penalty metric; Sherman--Morrison avoids a dense matrix.
+ // This damps stiff volume oscillations without smoothing recorded objectives.
+ real rankWeight=step*rho*(dc'*descent)/(1.+step*rho*(dc'*vc));
+ descent-=rankWeight*vc; descent*=-step; deltaPhi[]=descent;
+ real frac=1., slope=grad'*descent, oldE=E, oldJ=J, oldV=V, oldReg=reg;
+ phiOld=phi; us1[]=u1[];
+ bool accepted=false;
+ int rejectedCore=0,rejectedEnergy=0,rejectedVolume=0;
+ int directionUsed=-1;
+ real[int] baseDirection=descent;
+ real baseMax=deltaPhi[].linfty;
+ real trunkPair=dc'*trunkMask[],wholePair=dc'*repairMask[];
+ redistribution=0.;
+ if(abs(trunkPair)>1.e-14) redistribution=-repairMask+(wholePair/trunkPair)*trunkMask;
+ real redistributionMax=redistribution[].linfty;
+ // A core-violating direction is changed, not repeatedly shrunk to zero.
+ // The correction dilates the junction and compensates in the trunk.
+ // dc'*redistribution=0: volume is preserved to first order. All boundary
+ // values are zero. The nonlinear volume filter is checked independently.
+ // This is a trial-direction safeguard, not a fixed fluid skeleton or an
+ // extra objective. Every candidate must be a descent direction for the
+ // current augmented energy and pass its actual-state Armijo test.
+ // With width checking off, use only the unmodified smoothed gradient.
+ for(int attempt=0;attempt<(enforceConnected?8:1) && !accepted;attempt++) {
+  descent=baseDirection;
+  if(attempt>0) {
+   if(redistributionMax<1.e-14)break;
+   real dilation=.1*pow(2.,attempt-1)*baseMax/redistributionMax;
+   descent+=dilation*redistribution[];
+  }
+  slope=grad'*descent;
+  if(slope>=0.)continue;
+  deltaPhi[]=descent;
+  frac=min(1.,maxMove/max(1.e-30,deltaPhi[].linfty));
+  for(int ls=0;ls<12;ls++) {
+   phi[]=phiOld[]; phi[]+=frac*descent;
+   CheckConnectivity;
+   if(!connected) {rejectedCore++;break;}
+   real trialVolume=int3d(Th,qforder=5)(HF(phi));
+   if(abs(trialVolume/target-1.)>max(abs(oldV/target-1.),.01)+1.e-8) {
+    rejectedVolume++;frac*=.5;continue;
+   }
+   StateSolve;
+   if(E<=oldE+1.e-4*frac*slope) {accepted=true;directionUsed=attempt;break;}
+   rejectedEnergy++;frac*=.5;
+  }
+ }
+ if(!accepted) {phi=phiOld; StateSolve;cout<<"Line search stopped at "<<it<<"; core rejections="<<rejectedCore<<" volume rejections="<<rejectedVolume<<" energy rejections="<<rejectedEnergy<<endl;break;}
+ int rein=0;
+ if(reinitEvery>0 && it%reinitEvery==0) {
+  phiOld=phi; real beforeE=E, beforeV=V;
+  distance(Th,phi,phiSD[],distmax=sqrt(3.));
+  phi=.9*phiOld+.1*phiSD;
+  for(int k=0;k<phi[].n;k++) if(sb[k]>.5) phi[][k]=phiInitial[][k];
+  real lo=-1., hi=1.; Wh rebase=phi;
+  for(int k=0;k<35;k++) {real mid=.5*(lo+hi);phi=rebase+mid*mask;
+   real vv=int3d(Th,qforder=5)(HF(phi)); if(vv>beforeV)lo=mid;else hi=mid;}
+  StateSolve;
+  CheckConnectivity;
+  if(connected && E<=beforeE+1.e-10) rein=1;
+  else {phi=phiOld;StateSolve;rein=-1;}
+ }
+ // The multiplier is fixed during line search. Its updates change E itself.
+ hist<<it<<","<<J<<","<<V<<","<<V/target-1.<<","<<E<<","<<J/Jref+.5*rho*(V/target-1.)^2+reg<<","<<lambdaVol<<","<<frac<<","<<rein<<","<<residual<<endl;
+ hist.flush;
+ cout<<"it "<<it<<" J "<<J<<" VolFluid "<<V<<" c "<<V/target-1.<<" E "<<E<<" step "<<frac<<" reinit "<<rein<<endl;
+ cout<<"  core rejections="<<rejectedCore<<" volume rejections="<<rejectedVolume<<" energy rejections="<<rejectedEnergy<<" direction="<<directionUsed<<" raw update max="<<deltaPhi[].linfty<<endl;
+ completed=it;
+ if(multiplierEvery>0 && it%multiplierEvery==0) {lambdaVol+=multiplierRelax*rho*(V/target-1.);E=J/Jref+lambdaVol*(V/target-1.)+.5*rho*(V/target-1.)^2+reg;}
+ {
+  ofstream snap(tag+"_iter"+it+"_phi.txt");snap.precision(15);for(int k=0;k<Th.nv;k++) snap<<phi(Th(k).x,Th(k).y,Th(k).z)<<endl;
+ }
+ if(it%10==0) savevtk(tag+"_iter"+it+".vtu",Th,phi,[u1,u2,u3],p,order=vtkOrder,dataname="phi velocity pressure");
+}
+savevtk(tag+"_final.vtu",Th,phi,[u1,u2,u3],p,order=vtkOrder,dataname="phi velocity pressure");
+{ofstream f(tag+"_final_phi.txt");f.precision(15);for(int k=0;k<Th.nv;k++) f<<phi(Th(k).x,Th(k).y,Th(k).z)<<endl;}
+real fluxIn=int2d(Th,4)(u1),fluxOut=int2d(Th,2)(u1),pmean=int3d(Th)(p);
+cout<<"DONE steps="<<completed<<" J="<<J<<" volume="<<V<<" inlet="<<fluxIn<<" outlet="<<fluxOut<<" pmean="<<pmean<<" residual="<<residual<<endl;
+real drag=int3d(Th,qforder=5)((mu/Kperm)*HP(phi)*(u1^2+u2^2+u3^2));
+real slip=int3d(Th,qforder=5)((alpha*mu/sqrt(Kperm))*DD(phi)*GG(phi)*(PX(phi,u1,u2,u3)^2+PY(phi,u1,u2,u3)^2+PZ(phi,u1,u2,u3)^2));
+{ofstream summary(tag+"_summary.txt");summary.precision(15);
+ summary<<"completed "<<completed<<endl<<"Jviscous "<<J<<endl<<"VolFluid "<<V<<endl<<"target "<<target<<endl
+ <<"Jref "<<Jref<<endl<<"lambda_for_restart "<<lambdaVol<<endl
+ <<"relative_volume_error "<<V/target-1.<<endl<<"Jdarcy_diagnostic_only "<<drag<<endl<<"Jslip_diagnostic_only "<<slip<<endl
+ <<"inlet_flux "<<fluxIn<<endl
+ <<"inlet_A_flux "<<int2d(Th,4)(u1*(y<.5))<<endl
+ <<"inlet_B_flux "<<int2d(Th,4)(u1*(y>=.5))<<endl
+ <<"outlet_A_flux "<<int2d(Th,2)(u1*(y<.5))<<endl
+ <<"outlet_B_flux "<<int2d(Th,2)(u1*(y>=.5))<<endl<<"pressure_mean "<<pmean<<endl<<"linear_residual "<<residual<<endl;}
