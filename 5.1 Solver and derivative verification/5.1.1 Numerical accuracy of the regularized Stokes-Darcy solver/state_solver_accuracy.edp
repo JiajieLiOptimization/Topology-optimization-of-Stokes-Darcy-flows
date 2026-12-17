@@ -1,0 +1,277 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.1.1: Numerical accuracy of the regularized Stokes-Darcy solver
+// Purpose: Verify the MINI finite element solver using a manufactured solution.
+
+include "getARGV.idp"
+load "MUMPS_seq"
+verbosity=0;
+DefaultSolver=getARGV("-solver","MUMPS");
+
+// Fixed physical and regularization parameters.
+real mu=1.0;
+real Kperm=1.0;
+real alphaBJS=1.0;
+real eps=0.10;
+real eta=1.0e-3;
+real zeta=1.0e-8;
+string outputTag=getARGV("-tag","state_solver_accuracy");
+real interfaceAmp=0.10;
+real interfaceWave=4.0*pi;
+int quadratureOrder=getARGV("-qorder",10);
+
+int midFineN=getARGV("-midFineN",96);
+int fineN=getARGV("-fineN",192);
+int[int] nGrid=[24,48,midFineN,fineN];
+
+macro Heav(s,e) ((s)<=-(e)?0.0:((s)>=(e)?1.0:0.5*(1.0+(s)/(e)+sin(pi*(s)/(e))/pi)))//
+macro Delta(s,e) (abs(s)>=(e)?0.0:0.5/(e)*(1.0+cos(pi*(s)/(e))))//
+macro EE(a,b,c,d) (dx(a)*dx(c)+dy(b)*dy(d)+0.5*(dy(a)+dx(b))*(dy(c)+dx(d)))//
+macro GH(l) (sqrt(dx(l)^2+dy(l)^2+zeta^2))//
+macro NXH(l) (dx(l)/GH(l))//
+macro NYH(l) (dy(l)/GH(l))//
+macro HPH(l) (eta+(1.0-eta)*Heav(l,eps))//
+macro HFH(l) (eta+(1.0-eta)*(1.0-Heav(l,eps)))//
+macro DH(l) (Delta(l,eps))//
+macro PT11H(l) (1.0-NXH(l)^2)//
+macro PT12H(l) (-NXH(l)*NYH(l))//
+macro PT22H(l) (1.0-NYH(l)^2)//
+
+// S-shaped interface: Phi<0 is free flow and Phi>0 is porous medium.
+func Phi=x-0.5-interfaceAmp*sin(interfaceWave*y);
+func Phix=1.0;
+func Phiy=-interfaceAmp*interfaceWave*cos(interfaceWave*y);
+func GExact=sqrt(Phix^2+Phiy^2+zeta^2);
+func NxExact=Phix/GExact;
+func NyExact=Phiy/GExact;
+func Pt11Exact=1.0-NxExact^2;
+func Pt12Exact=-NxExact*NyExact;
+func Pt22Exact=1.0-NyExact^2;
+
+func H0pExact=Heav(Phi,eps);
+func HpExact=eta+(1.0-eta)*H0pExact;
+func HfExact=eta+(1.0-eta)*(1.0-H0pExact);
+func DeltaExact=Delta(Phi,eps);
+func HfExactX=-(1.0-eta)*DeltaExact*Phix;
+func HfExactY=-(1.0-eta)*DeltaExact*Phiy;
+
+// Psi=sin(pi*x)^2 sin(pi*y)^2, U=(d_y Psi,-d_x Psi).
+func U1= pi*sin(pi*x)^2*sin(2.0*pi*y);
+func U2=-pi*sin(2.0*pi*x)*sin(pi*y)^2;
+func U1x= pi^2*sin(2.0*pi*x)*sin(2.0*pi*y);
+func U1y= 2.0*pi^2*sin(pi*x)^2*cos(2.0*pi*y);
+func U2x=-2.0*pi^2*cos(2.0*pi*x)*sin(pi*y)^2;
+func U2y=-pi^2*sin(2.0*pi*x)*sin(2.0*pi*y);
+func U1xx= 2.0*pi^3*cos(2.0*pi*x)*sin(2.0*pi*y);
+func U1yy=-4.0*pi^3*sin(pi*x)^2*sin(2.0*pi*y);
+func U2xx= 4.0*pi^3*sin(2.0*pi*x)*sin(pi*y)^2;
+func U2yy=-2.0*pi^3*sin(2.0*pi*x)*cos(2.0*pi*y);
+func Sxy=U1y+U2x;
+func SxyX=2.0*pi^3*sin(2.0*pi*x)*cos(2.0*pi*y)+U2xx;
+func SxyY=U1yy-2.0*pi^3*cos(2.0*pi*x)*sin(2.0*pi*y);
+
+func PExact=sin(2.0*pi*x)*sin(2.0*pi*y);
+func PExactX=2.0*pi*cos(2.0*pi*x)*sin(2.0*pi*y);
+func PExactY=2.0*pi*sin(2.0*pi*x)*cos(2.0*pi*y);
+
+// Continuous manufactured load:
+// F=-div(2*mu*Hf*E(U))+(mu/K)*Hp*U+grad(P)
+//   +(alpha*mu/sqrt(K))*delta*|grad Phi|*P_tau^T P_tau U.
+func F1=-2.0*mu*(HfExactX*U1x+HfExact*U1xx)
+        -mu*(HfExactY*Sxy+HfExact*SxyY)
+        +(mu/Kperm)*HpExact*U1+PExactX
+        +(alphaBJS*mu/sqrt(Kperm))*DeltaExact*GExact
+         *((Pt11Exact^2+Pt12Exact^2)*U1
+          +(Pt11Exact*Pt12Exact+Pt12Exact*Pt22Exact)*U2);
+func F2=-mu*(HfExactX*Sxy+HfExact*SxyX)
+        -2.0*mu*(HfExactY*U2y+HfExact*U2yy)
+        +(mu/Kperm)*HpExact*U2+PExactY
+        +(alphaBJS*mu/sqrt(Kperm))*DeltaExact*GExact
+         *((Pt12Exact*Pt11Exact+Pt22Exact*Pt12Exact)*U1
+          +(Pt12Exact^2+Pt22Exact^2)*U2);
+
+ofstream conv(outputTag+".csv");
+ofstream geom(outputTag+"_geometry.csv");
+ofstream profile(outputTag+"_profile_finest.csv");
+conv.precision(16);
+geom.precision(16);
+profile.precision(16);
+
+conv << "N,nv,nt,ndof,hmax,hmin,hmax_over_hmin,min_quality,max_quality,band_cells,"
+     << "mu,K,alpha,epsilon,eta,zeta,qorder,"
+     << "uL2_free,eoc_uL2_free,uH1_free,eoc_uH1_free,pL2_free,eoc_pL2_free,"
+     << "uL2_porous,eoc_uL2_porous,pL2_porous,eoc_pL2_porous,"
+     << "pH1semi_porous,eoc_pH1semi_porous,divL2,eoc_divL2,"
+     << "bjs_weighted,eoc_bjs_weighted,"
+     << "phiL2,eoc_phiL2,phiH1semi,eoc_phiH1semi,pressure_mean,"
+     << "linear_residual" << endl;
+geom << "y,x_interface,x_minus_eps,x_plus_eps" << endl;
+profile << "x,y,u1_h,u2_h,p_h,u1_exact,u2_exact,p_exact,Phi,Hf,Hp" << endl;
+
+for(int j=0;j<=400;j++){
+ real yy=j/400.0;
+ real xc=0.5+interfaceAmp*sin(interfaceWave*yy);
+ geom << yy << "," << xc << "," << xc-eps << "," << xc+eps << endl;
+}
+
+real oldH=-1.0;
+real oldUf=-1.0,oldH1f=-1.0,oldPf=-1.0,oldUp=-1.0,oldPp=-1.0;
+real oldPgrad=-1.0,oldDiv=-1.0,oldBJS=-1.0;
+real oldPhiL2=-1.0,oldPhiH1=-1.0;
+
+for(int ilev=0;ilev<nGrid.n;ilev++){
+ int nSide=nGrid[ilev];
+ real hTarget=1.0/nSide;
+
+ // A constant metric produces a reproducible quasi-uniform unstructured mesh.
+ mesh Th=square(4,4,flags=1);
+ Th=adaptmesh(Th,hTarget,IsMetric=1,nbvx=12*nSide*nSide);
+ Th=adaptmesh(Th,hTarget,IsMetric=1,nbvx=12*nSide*nSide);
+ real hMax=Th.hmax;
+ real hMin=Th.hmin;
+ real hRatio=(oldH>0.0)?oldH/hMax:-1.0;
+ fespace Q0h(Th,P0);
+ Q0h meshQuality=4.0*area/(sqrt(3.0)*hTriangle^2);
+ real minQuality=meshQuality[].min;
+ real maxQuality=meshQuality[].max;
+
+ fespace Xh(Th,[P1b,P1b,P1]);
+ Xh [u1h,u2h,ph],[v1h,v2h,qh];
+ fespace Wh(Th,P1);
+ Wh phi=Phi;
+
+ varf StateBilinear([u1h,u2h,ph],[v1h,v2h,qh])=
+   int2d(Th,qforder=quadratureOrder)(
+       2.0*mu*HFH(phi)*EE(u1h,u2h,v1h,v2h)
+      +(mu/Kperm)*HPH(phi)*(u1h*v1h+u2h*v2h)
+      -ph*(dx(v1h)+dy(v2h))-qh*(dx(u1h)+dy(u2h)))
+  +int2d(Th,qforder=quadratureOrder)(
+      (alphaBJS*mu/sqrt(Kperm))*DH(phi)*GH(phi)
+      *((PT11H(phi)*u1h+PT12H(phi)*u2h)
+        *(PT11H(phi)*v1h+PT12H(phi)*v2h)
+       +(PT12H(phi)*u1h+PT22H(phi)*u2h)
+        *(PT12H(phi)*v1h+PT22H(phi)*v2h)))
+  +on(1,2,3,4,u1h=0.0,u2h=0.0);
+
+ varf StateLoad([u1h,u2h,ph],[v1h,v2h,qh])=
+   int2d(Th,qforder=quadratureOrder)(F1*v1h+F2*v2h)
+  +on(1,2,3,4,u1h=0.0,u2h=0.0);
+
+ matrix A=StateBilinear(Xh,Xh);
+ real[int] rhs=StateLoad(0,Xh);
+ varf MeanPressure([u1h,u2h,ph],[v1h,v2h,qh])=
+      int2d(Th,qforder=quadratureOrder)(qh);
+ real[int] meanVector=MeanPressure(0,Xh);
+ matrix Aaug=[[A,meanVector],[meanVector',0.0]];
+ real[int] zero(1),rhsAug(Xh.ndof+1),solAug(Xh.ndof+1),lambda(1);
+ zero=0.0;
+ rhsAug=[rhs,zero];
+ set(Aaug,solver=sparsesolver);
+ solAug=Aaug^-1*rhsAug;
+ real[int] algebraicResidual=Aaug*solAug;
+ algebraicResidual-=rhsAug;
+ real relativeLinearResidual=algebraicResidual.l2/max(1.0,rhsAug.l2);
+ [u1h[],lambda]=solAug;
+
+ real pMean=int2d(Th,qforder=quadratureOrder)(ph)/int2d(Th,qforder=quadratureOrder)(1.0);
+ real eUf=sqrt(int2d(Th,qforder=quadratureOrder)((Phi<0.0)*
+             ((u1h-U1)^2+(u2h-U2)^2)));
+ real eH1f=sqrt(int2d(Th,qforder=quadratureOrder)((Phi<0.0)*(
+             (u1h-U1)^2+(u2h-U2)^2
+            +(dx(u1h)-U1x)^2+(dy(u1h)-U1y)^2
+            +(dx(u2h)-U2x)^2+(dy(u2h)-U2y)^2)));
+ real ePf=sqrt(int2d(Th,qforder=quadratureOrder)((Phi<0.0)*(ph-PExact)^2));
+ real eUp=sqrt(int2d(Th,qforder=quadratureOrder)((Phi>0.0)*
+             ((u1h-U1)^2+(u2h-U2)^2)));
+ real ePp=sqrt(int2d(Th,qforder=quadratureOrder)((Phi>0.0)*(ph-PExact)^2));
+ real ePgrad=sqrt(int2d(Th,qforder=quadratureOrder)((Phi>0.0)*(
+             (dx(ph)-PExactX)^2+(dy(ph)-PExactY)^2)));
+
+ // Audit quantities retained in the CSV.
+ real eDiv=sqrt(int2d(Th,qforder=quadratureOrder)((dx(u1h)+dy(u2h))^2));
+ real eBJS=sqrt(int2d(Th,qforder=quadratureOrder)(DeltaExact*GExact
+   *((Pt11Exact*(u1h-U1)+Pt12Exact*(u2h-U2))^2
+    +(Pt12Exact*(u1h-U1)+Pt22Exact*(u2h-U2))^2)));
+ real ePhiL2=sqrt(int2d(Th,qforder=quadratureOrder)((phi-Phi)^2));
+ real ePhiH1=sqrt(int2d(Th,qforder=quadratureOrder)(
+                    (dx(phi)-Phix)^2+(dy(phi)-Phiy)^2));
+
+ real rUf=(oldUf>0.0)?log(oldUf/eUf)/log(hRatio):-1.0;
+ real rH1f=(oldH1f>0.0)?log(oldH1f/eH1f)/log(hRatio):-1.0;
+ real rPf=(oldPf>0.0)?log(oldPf/ePf)/log(hRatio):-1.0;
+ real rUp=(oldUp>0.0)?log(oldUp/eUp)/log(hRatio):-1.0;
+ real rPp=(oldPp>0.0)?log(oldPp/ePp)/log(hRatio):-1.0;
+ real rPgrad=(oldPgrad>0.0)?log(oldPgrad/ePgrad)/log(hRatio):-1.0;
+ real rDiv=(oldDiv>0.0)?log(oldDiv/eDiv)/log(hRatio):-1.0;
+ real rBJS=(oldBJS>0.0)?log(oldBJS/eBJS)/log(hRatio):-1.0;
+ real rPhiL2=(oldPhiL2>0.0)?log(oldPhiL2/ePhiL2)/log(hRatio):-1.0;
+ real rPhiH1=(oldPhiH1>0.0)?log(oldPhiH1/ePhiH1)/log(hRatio):-1.0;
+
+ conv << nSide << "," << Th.nv << "," << Th.nt << "," << Xh.ndof
+      << "," << hMax << "," << hMin << "," << hMax/hMin
+      << "," << minQuality << "," << maxQuality << "," << 2.0*eps/hMax
+      << "," << mu << "," << Kperm << "," << alphaBJS
+      << "," << eps << "," << eta << "," << zeta << "," << quadratureOrder
+      << "," << eUf << "," << rUf << "," << eH1f << "," << rH1f
+      << "," << ePf << "," << rPf << "," << eUp << "," << rUp
+      << "," << ePp << "," << rPp << "," << ePgrad << "," << rPgrad
+      << "," << eDiv << "," << rDiv << "," << eBJS << "," << rBJS
+      << "," << ePhiL2 << "," << rPhiL2
+      << "," << ePhiH1 << "," << rPhiH1 << "," << pMean
+      << "," << relativeLinearResidual << endl;
+
+ cout << "N=" << nSide << " hmax=" << hMax
+      << " ufL2=" << eUf << "(" << rUf << ")"
+      << " ufH1=" << eH1f << "(" << rH1f << ")"
+      << " pfL2=" << ePf << "(" << rPf << ")"
+      << " upL2=" << eUp << "(" << rUp << ")"
+      << " ppL2=" << ePp << "(" << rPp << ")" << endl;
+
+ if(ilev==nGrid.n-1){
+  fespace Vplot(Th,P1);
+  Vplot Hfplot=HFH(phi),Hpplot=HPH(phi);
+  string fieldName=outputTag+"_fields_N"+nSide+".dat";
+  ofstream tec(fieldName);
+  tec.precision(16);
+  tec << "TITLE=\"Regularized Stokes-Darcy manufactured solution\"" << endl;
+  tec << "VARIABLES=\"X\",\"Y\",\"U_h\",\"V_h\","
+      << "\"VelocityMagnitude_h\",\"Pressure_h\","
+      << "\"U_exact\",\"V_exact\",\"Pressure_exact\","
+      << "\"VelocityError\",\"PressureError\",\"Phi\","
+      << "\"Hf\",\"Hp\",\"Delta\"" << endl;
+  int nPlot=240;
+  tec << "ZONE T=\"N=" << nSide
+      << "\", I=" << nPlot+1 << ", J=" << nPlot+1
+      << ", DATAPACKING=POINT" << endl;
+  for(int jy=0;jy<=nPlot;jy++){
+   real yy=jy/(1.0*nPlot);
+   for(int ix=0;ix<=nPlot;ix++){
+    real xx=ix/(1.0*nPlot);
+    real uh=u1h(xx,yy),vh=u2h(xx,yy),pval=ph(xx,yy);
+    real ue=U1(xx,yy),ve=U2(xx,yy),pex=PExact(xx,yy);
+    tec << xx << " " << yy << " " << uh << " " << vh << " "
+        << sqrt(uh^2+vh^2) << " " << pval << " "
+        << ue << " " << ve << " " << pex << " "
+        << sqrt((uh-ue)^2+(vh-ve)^2) << " " << abs(pval-pex) << " "
+        << Phi(xx,yy) << " " << Hfplot(xx,yy) << " "
+        << Hpplot(xx,yy) << " " << Delta(Phi(xx,yy),eps) << endl;
+   }
+  }
+
+  real yCut=0.25;
+  for(int i=0;i<=400;i++){
+   real xx=i/400.0;
+   profile << xx << "," << yCut << "," << u1h(xx,yCut)
+           << "," << u2h(xx,yCut) << "," << ph(xx,yCut)
+           << "," << U1(xx,yCut) << "," << U2(xx,yCut)
+           << "," << PExact(xx,yCut) << "," << Phi(xx,yCut)
+           << "," << Hfplot(xx,yCut) << "," << Hpplot(xx,yCut) << endl;
+  }
+ }
+
+ oldH=hMax;
+ oldUf=eUf; oldH1f=eH1f; oldPf=ePf; oldUp=eUp; oldPp=ePp;
+ oldPgrad=ePgrad; oldDiv=eDiv; oldBJS=eBJS;
+ oldPhiL2=ePhiL2; oldPhiH1=ePhiH1;
+}
+
+cout << "Wrote " << outputTag << ".csv and plotting data." << endl;

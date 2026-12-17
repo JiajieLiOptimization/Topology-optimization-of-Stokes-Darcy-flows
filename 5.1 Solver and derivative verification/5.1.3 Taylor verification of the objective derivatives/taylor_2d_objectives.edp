@@ -1,0 +1,234 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.1.3: Taylor verification in two dimensions
+// Purpose: Check the derivatives of the viscous-energy and tracking objectives.
+
+include "getARGV.idp"
+verbosity=0;
+
+// Square domain, flat base interface. Manufactured loads remain fixed in all perturbations.
+real mu=1.0;
+real Kperm=1.0;
+real alphaBJS=1.0;
+real eps=0.10;
+real eta=1.0e-3;
+real zeta=getARGV("-zeta",1.0e-8);
+string outputTag=getARGV("-tag","taylor_2d");
+real interfaceAmp=getARGV("-curve",0.04);
+real interfaceWave=4.0*pi;
+
+int nSide=getARGV("-N",32);
+int direction=getARGV("-direction",3);
+real perWeight=0.02;
+
+macro Heav(s,e) ((s)<=-(e)?0.0:((s)>=(e)?1.0:0.5*(1.0+(s)/(e)+sin(pi*(s)/(e))/pi)))//
+macro Delta(s,e) (abs(s)>=(e)?0.0:0.5/(e)*(1.0+cos(pi*(s)/(e))))//
+macro EE(a,b,c,d) (dx(a)*dx(c)+dy(b)*dy(d)+0.5*(dy(a)+dx(b))*(dy(c)+dx(d)))//
+macro GH(l) (sqrt(dx(l)^2+dy(l)^2+zeta^2))//
+macro NXH(l) (dx(l)/GH(l))//
+macro NYH(l) (dy(l)/GH(l))//
+macro HPH(l) (eta+(1.0-eta)*Heav(l,eps))//
+macro HFH(l) (eta+(1.0-eta)*(1.0-Heav(l,eps)))//
+macro DH(l) (Delta(l,eps))//
+macro PT11H(l) (1.0-NXH(l)^2)//
+macro PT12H(l) (-NXH(l)*NYH(l))//
+macro PT22H(l) (1.0-NYH(l)^2)//
+
+// Flat interface: Phi<0 is free flow and Phi>0 is porous medium.
+func Phi=x-0.5-interfaceAmp*sin(interfaceWave*y);
+func Phix=1.0;
+func Phiy=-interfaceAmp*interfaceWave*cos(interfaceWave*y);
+func GExact=sqrt(Phix^2+Phiy^2+zeta^2);
+func NxExact=Phix/GExact;
+func NyExact=Phiy/GExact;
+func Pt11Exact=1.0-NxExact^2;
+func Pt12Exact=-NxExact*NyExact;
+func Pt22Exact=1.0-NyExact^2;
+
+func H0pExact=Heav(Phi,eps);
+func HpExact=eta+(1.0-eta)*H0pExact;
+func HfExact=eta+(1.0-eta)*(1.0-H0pExact);
+func DeltaExact=Delta(Phi,eps);
+func HfExactX=-(1.0-eta)*DeltaExact*Phix;
+func HfExactY=-(1.0-eta)*DeltaExact*Phiy;
+
+// Psi=sin(pi*x)^2 sin(pi*y)^2, U=(d_y Psi,-d_x Psi).
+func U1= pi*sin(pi*x)^2*sin(2.0*pi*y);
+func U2=-pi*sin(2.0*pi*x)*sin(pi*y)^2;
+func U1x= pi^2*sin(2.0*pi*x)*sin(2.0*pi*y);
+func U1y= 2.0*pi^2*sin(pi*x)^2*cos(2.0*pi*y);
+func U2x=-2.0*pi^2*cos(2.0*pi*x)*sin(pi*y)^2;
+func U2y=-pi^2*sin(2.0*pi*x)*sin(2.0*pi*y);
+func U1xx= 2.0*pi^3*cos(2.0*pi*x)*sin(2.0*pi*y);
+func U1yy=-4.0*pi^3*sin(pi*x)^2*sin(2.0*pi*y);
+func U2xx= 4.0*pi^3*sin(2.0*pi*x)*sin(pi*y)^2;
+func U2yy=-2.0*pi^3*sin(2.0*pi*x)*cos(2.0*pi*y);
+func Sxy=U1y+U2x;
+func SxyX=2.0*pi^3*sin(2.0*pi*x)*cos(2.0*pi*y)+U2xx;
+func SxyY=U1yy-2.0*pi^3*cos(2.0*pi*x)*sin(2.0*pi*y);
+
+func PExact=sin(2.0*pi*x)*sin(2.0*pi*y);
+func PExactX=2.0*pi*cos(2.0*pi*x)*sin(2.0*pi*y);
+func PExactY=2.0*pi*sin(2.0*pi*x)*cos(2.0*pi*y);
+
+// Continuous manufactured load:
+// F=-div(2*mu*Hf*E(U))+(mu/K)*Hp*U+grad(P)
+//   +(alpha*mu/sqrt(K))*delta*|grad Phi|*P_tau^T P_tau U.
+func F1=-2.0*mu*(HfExactX*U1x+HfExact*U1xx)
+        -mu*(HfExactY*Sxy+HfExact*SxyY)
+        +(mu/Kperm)*HpExact*U1+PExactX
+        +(alphaBJS*mu/sqrt(Kperm))*DeltaExact*GExact
+         *((Pt11Exact^2+Pt12Exact^2)*U1
+          +(Pt11Exact*Pt12Exact+Pt12Exact*Pt22Exact)*U2);
+func F2=-mu*(HfExactX*Sxy+HfExact*SxyX)
+        -2.0*mu*(HfExactY*U2y+HfExact*U2yy)
+        +(mu/Kperm)*HpExact*U2+PExactY
+        +(alphaBJS*mu/sqrt(Kperm))*DeltaExact*GExact
+         *((Pt12Exact*Pt11Exact+Pt22Exact*Pt12Exact)*U1
+          +(Pt12Exact^2+Pt22Exact^2)*U2);
+
+// Both objectives use the same state. Observations are fixed, not recomputed.
+func obs1=0.8*U1;
+func obs2=0.8*U2;
+
+mesh Th=square(nSide,nSide,flags=1);
+fespace Xh(Th,[P1b,P1b,P1]);
+Xh [u1,u2,p],[v1,v2,q],[ub1,ub2,pb],[y1,y2,r];
+fespace Wh(Th,P1);
+Wh phiBase=Phi,phi=phiBase,hh;
+if(direction==1) hh=sin(pi*x)*sin(pi*y)*(1.0+0.2*sin(2*pi*y));
+else if(direction==3) hh=sin(pi*x)*sin(4*pi*y);
+else hh=sin(pi*x)*sin(pi*y)*(1.0+0.3*cos(2*pi*y));
+hh=hh/hh[].linfty;
+
+macro DDelta(s) (abs(s)>=eps?0.0:-pi/(2.0*eps^2)*sin(pi*s/eps))//
+macro GD(l) ((dx(l)*dx(hh)+dy(l)*dy(hh))/GH(l))//
+macro MX(l) ((dx(hh)-NXH(l)*GD(l))/GH(l))//
+macro MY(l) ((dy(hh)-NYH(l)*GD(l))/GH(l))//
+macro DP11(l) (-2.0*NXH(l)*MX(l))//
+macro DP12(l) (-MX(l)*NYH(l)-NXH(l)*MY(l))//
+macro DP22(l) (-2.0*NYH(l)*MY(l))//
+macro PX(l,a,b) (PT11H(l)*a+PT12H(l)*b)//
+macro PY(l,a,b) (PT12H(l)*a+PT22H(l)*b)//
+macro DPX(l,a,b) (DP11(l)*a+DP12(l)*b)//
+macro DPY(l,a,b) (DP12(l)*a+DP22(l)*b)//
+
+// Do not simplify P^T P to P: for zeta>0, n is not exactly unit length.
+varf State([u1,u2,p],[v1,v2,q])=
+ int2d(Th,qforder=10)(
+  2*mu*HFH(phi)*EE(u1,u2,v1,v2)
+  +(mu/Kperm)*HPH(phi)*(u1*v1+u2*v2)
+  -p*(dx(v1)+dy(v2))-q*(dx(u1)+dy(u2))
+  +(alphaBJS*mu/sqrt(Kperm))*DH(phi)*GH(phi)
+   *(PX(phi,u1,u2)*PX(phi,v1,v2)+PY(phi,u1,u2)*PY(phi,v1,v2)))
+ +on(1,2,3,4,u1=0,u2=0);
+varf Load([u1,u2,p],[v1,v2,q])=
+ int2d(Th,qforder=10)(F1*v1+F2*v2)
+ +on(1,2,3,4,u1=0,u2=0);
+varf Mean([u1,u2,p],[v1,v2,q])=int2d(Th,qforder=10)(q);
+
+// Homogeneous Dirichlet rows and columns are eliminated symmetrically.
+// A scalar multiplier enforces integral(p)=0, without pressure penalization.
+matrix A=State(Xh,Xh,tgv=-2);
+real[int] rhs=Load(0,Xh,tgv=-2),cv=Mean(0,Xh);
+matrix Aaug=[[A,cv],[cv',0.0]];
+real[int] zero(1),rhsAug(Xh.ndof+1),solAug(Xh.ndof+1),lambda(1);
+zero=0;
+rhsAug=[rhs,zero];
+set(Aaug,solver=sparsesolver);
+solAug=Aaug^-1*rhsAug;
+[u1[],lambda]=solAug;
+ub1[]=u1[];
+matrix AT=Aaug';
+set(AT,solver=sparsesolver);
+
+real[int] Jbase(2),derivative(2);
+Jbase[0]=int2d(Th,qforder=10)(2*mu*HFH(phi)*EE(u1,u2,u1,u2));
+Jbase[1]=int2d(Th,qforder=10)(0.5*((u1-obs1)^2+(u2-obs2)^2)
+                   +perWeight*DH(phi)*GH(phi));
+ofstream info(outputTag+"_summary.txt");
+info.precision(16);
+info << "Omega=(0,1)^2; phiBase=x-0.5-curve*sin(4*pi*y); homogeneous velocity boundary data." << endl;
+info << "N=" << nSide << " nv=" << Th.nv << " nt=" << Th.nt
+     << " ndof=" << Xh.ndof << " direction=" << direction << endl;
+info << "mu=" << mu << " K=" << Kperm << " alpha=" << alphaBJS
+     << " epsilon=" << eps << " eta=" << eta << " zeta=" << zeta
+     << " gammaPer=" << perWeight << " curve=" << interfaceAmp << endl;
+info << "pressureMean=" << int2d(Th,qforder=10)(p) << endl;
+
+for(int j=0;j<2;j++){
+ varf AdjointLoad([u1,u2,p],[v1,v2,q])=
+  int2d(Th,qforder=10)(
+   (j==0?1.0:0.0)*4*mu*HFH(phi)*EE(ub1,ub2,v1,v2)
+   +(j==1?1.0:0.0)*((ub1-obs1)*v1+(ub2-obs2)*v2))
+  +on(1,2,3,4,u1=0,u2=0);
+ real[int] arhs=AdjointLoad(0,Xh,tgv=-2);
+ rhsAug=[arhs,zero];
+ solAug=AT^-1*rhsAug;
+ [y1[],lambda]=solAug;
+
+ real dExplicit;
+ if(j==0) dExplicit=int2d(Th,qforder=10)(
+   -2*mu*(1-eta)*DH(phi)*hh*EE(ub1,ub2,ub1,ub2));
+ else dExplicit=int2d(Th,qforder=10)(
+   perWeight*(DDelta(phi)*hh*GH(phi)+DH(phi)*GD(phi)));
+ real dVisc=int2d(Th,qforder=10)(
+   -2*mu*(1-eta)*DH(phi)*hh*EE(ub1,ub2,y1,y2));
+ real dDarcy=int2d(Th,qforder=10)(
+   (mu/Kperm)*(1-eta)*DH(phi)*hh*(ub1*y1+ub2*y2));
+ real dProjector=int2d(Th,qforder=10)((alphaBJS*mu/sqrt(Kperm))*DH(phi)*GH(phi)*(
+   DPX(phi,ub1,ub2)*PX(phi,y1,y2)+DPY(phi,ub1,ub2)*PY(phi,y1,y2)
+  +PX(phi,ub1,ub2)*DPX(phi,y1,y2)+PY(phi,ub1,ub2)*DPY(phi,y1,y2)));
+ real dMeasure=int2d(Th,qforder=10)((alphaBJS*mu/sqrt(Kperm))
+  *(PX(phi,ub1,ub2)*PX(phi,y1,y2)+PY(phi,ub1,ub2)*PY(phi,y1,y2))
+  *(DDelta(phi)*hh*GH(phi)+DH(phi)*GD(phi)));
+ derivative[j]=dExplicit-dVisc-dDarcy-dProjector-dMeasure;
+ info << "J" << j+1 << "=" << Jbase[j] << " derivative=" << derivative[j]
+      << " explicit=" << dExplicit << " dA_visc=" << dVisc
+      << " dA_Darcy=" << dDarcy << " dA_projector=" << dProjector
+      << " dA_measure=" << dMeasure << endl;
+ cout << "J" << j+1 << "=" << Jbase[j] << " derivative=" << derivative[j] << endl;
+}
+
+// s is a perturbation amplitude, not physical time. No filtering, reinitialization,
+// volume projection, mesh change, or parameter change occurs in this sweep.
+ofstream out(outputTag+".txt");
+out.precision(16);
+out << "s J1plus J2plus R0_J1 R1_J1 rate0_J1 rate1_J1 FDerror_J1 centralError_J1"
+    << " R0_J2 R1_J2 rate0_J2 rate1_J2 FDerror_J2 centralError_J2" << endl;
+real[int] prev0(2),prev1(2),jp(2),jm(2);
+prev0=-1; prev1=-1;
+for(int k=0;k<11;k++){
+ real amp=0.02*pow(0.5,k);
+ for(int side=0;side<2;side++){
+  real signPert=(side==0?1.0:-1.0);
+  phi=phiBase+signPert*amp*hh;
+  A=State(Xh,Xh,tgv=-2);
+  Aaug=[[A,cv],[cv',0.0]];
+  rhsAug=[rhs,zero];
+  set(Aaug,solver=sparsesolver);
+  solAug=Aaug^-1*rhsAug;
+  [u1[],lambda]=solAug;
+  real aJ1=int2d(Th,qforder=10)(2*mu*HFH(phi)*EE(u1,u2,u1,u2));
+  real aJ2=int2d(Th,qforder=10)(0.5*((u1-obs1)^2+(u2-obs2)^2)
+                    +perWeight*DH(phi)*GH(phi));
+  if(side==0){jp[0]=aJ1; jp[1]=aJ2;}
+  else {jm[0]=aJ1; jm[1]=aJ2;}
+ }
+ out << amp << " " << jp[0] << " " << jp[1];
+ for(int j=0;j<2;j++){
+  real e0=abs(jp[j]-Jbase[j]);
+  real e1=abs(jp[j]-Jbase[j]-amp*derivative[j]);
+  real rate0=(k>0 && e0>0 && prev0[j]>0)?log(prev0[j]/e0)/log(2.0):-1;
+  real rate1=(k>0 && e1>0 && prev1[j]>0)?log(prev1[j]/e1)/log(2.0):-1;
+  real fdError=e1/amp;
+  real centralError=abs((jp[j]-jm[j])/(2*amp)-derivative[j]);
+  out << " " << e0 << " " << e1 << " " << rate0 << " " << rate1
+      << " " << fdError << " " << centralError;
+  cout << "s=" << amp << " J" << j+1 << " R1=" << e1
+       << " order=" << rate1 << " centralError=" << centralError << endl;
+  prev0[j]=e0; prev1[j]=e1;
+ }
+ out << endl;
+}
+cout << "Wrote " << outputTag << ".txt and " << outputTag << "_summary.txt" << endl;
+

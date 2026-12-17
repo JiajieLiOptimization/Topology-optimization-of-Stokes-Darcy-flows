@@ -1,0 +1,126 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.1.3: Taylor verification in three dimensions
+// Purpose: Check the derivative of the viscous-energy objective.
+
+load "msh3"
+load "distance"
+load "MUMPS_seq"
+include "getARGV.idp"
+verbosity=0;
+DefaultSolver=getARGV("-solver","MUMPS");
+int N=getARGV("-N",8);
+string tag=getARGV("-tag","taylor_3d");
+real mu=1., Kperm=getARGV("-K",0.0001), alpha=1.;
+real eta=0.001, zeta=1.e-4, eps=getARGV("-eps",1.2/N);
+real J=0.;
+mesh3 Th=cube(N,N,N);
+fespace Xh(Th,[P1b,P1b,P1b,P1]);
+fespace Wh(Th,P1);
+Xh [u1,u2,u3,p],[v1,v2,v3,q],[y1,y2,y3,r];
+Xh [d1,d2,d3,dp];
+Wh phi,phiBase,phiSD,hh;
+Wh inlet=max(0.,1.-((y-0.5)^2+(z-0.5)^2)/0.20^2);
+Wh outletA=max(0.,1.-((y-0.25)^2+(z-0.35)^2)/0.16^2);
+Wh outletB=max(0.,1.-((y-0.75)^2+(z-0.65)^2)/0.16^2);
+real Qin=int2d(Th,4)(inlet), Qa=int2d(Th,2)(outletA), Qb=int2d(Th,2)(outletB);
+assert(Qin>0 && Qa>0 && Qb>0);
+// Equal discrete flux split; positive x velocity on inlet and outlets.
+[d1,d2,d3,dp]=[(1.-x)*inlet+x*(0.5*Qin/Qa*outletA+0.5*Qin/Qb*outletB),0.,0.,0.];
+func seed0=sqrt(x*x+(y-.5)^2+(z-.5)^2)-.22;
+func seed1=sqrt((x-.32)^2+(y-.5)^2+(z-.5)^2)-.12;
+func seed2=sqrt((x-.56)^2+(y-.5)^2+(z-.5)^2)-.12;
+func seed3=sqrt((x-.76)^2+(y-.30)^2+(z-.40)^2)-.13;
+func seed4=sqrt((x-.76)^2+(y-.70)^2+(z-.60)^2)-.13;
+func seed5=sqrt((x-1.)^2+(y-.25)^2+(z-.35)^2)-.19;
+func seed6=sqrt((x-1.)^2+(y-.75)^2+(z-.65)^2)-.19;
+phi=min(min(min(seed0,seed1),min(seed2,seed3)),min(min(seed4,seed5),seed6));
+distance(Th,phi,phiSD[],distmax=sqrt(3.));
+phi=phiSD; phiBase=phi;
+macro HF(s) (eta+(1.-eta)*(s<=-eps?1.:(s>=eps?0.:.5*(1.-s/eps-sin(pi*s/eps)/pi)))) //
+macro HP(s) (1.+eta-HF(s)) //
+macro DD(s) (abs(s)>=eps?0.:(1.+cos(pi*s/eps))/(2.*eps)) //
+macro DDP(s) (abs(s)>=eps?0.:-pi*sin(pi*s/eps)/(2.*eps^2)) //
+macro GG(s) sqrt(dx(s)^2+dy(s)^2+dz(s)^2+zeta^2) //
+macro NX(s) (dx(s)/GG(s)) //
+macro NY(s) (dy(s)/GG(s)) //
+macro NZ(s) (dz(s)/GG(s)) //
+macro ND(s,a,b,c) (NX(s)*a+NY(s)*b+NZ(s)*c) //
+macro PX(s,a,b,c) (a-NX(s)*ND(s,a,b,c)) //
+macro PY(s,a,b,c) (b-NY(s)*ND(s,a,b,c)) //
+macro PZ(s,a,b,c) (c-NZ(s)*ND(s,a,b,c)) //
+macro EE(a,b,c,v,w,t) (dx(a)*dx(v)+dy(b)*dy(w)+dz(c)*dz(t)+.5*((dy(a)+dx(b))*(dy(v)+dx(w))+(dz(a)+dx(c))*(dz(v)+dx(t))+(dz(b)+dy(c))*(dz(w)+dy(t)))) //
+macro AV(a,b,c,pp,v,w,t,qq) (2.*mu*HF(phi)*EE(a,b,c,v,w,t)+(mu/Kperm)*HP(phi)*(a*v+b*w+c*t)-pp*(dx(v)+dy(w)+dz(t))-qq*(dx(a)+dy(b)+dz(c))+(alpha*mu/sqrt(Kperm))*DD(phi)*GG(phi)*(PX(phi,a,b,c)*PX(phi,v,w,t)+PY(phi,a,b,c)*PY(phi,v,w,t)+PZ(phi,a,b,c)*PZ(phi,v,w,t))) //
+varf Full([u1,u2,u3,p],[v1,v2,v3,q])=int3d(Th,qforder=5)(AV(u1,u2,u3,p,v1,v2,v3,q));
+varf Fixed([u1,u2,u3,p],[v1,v2,v3,q])=int3d(Th,qforder=5)(AV(u1,u2,u3,p,v1,v2,v3,q))+on(1,2,3,4,5,6,u1=0,u2=0,u3=0);
+varf Boundary([u1,u2,u3,p],[v1,v2,v3,q])=on(1,2,3,4,5,6,u1=1,u2=1,u3=1);
+varf Mean([u1,u2,u3,p],[v1,v2,v3,q])=int3d(Th)(q);
+// Trial names differ from the known state in the linear adjoint load.
+varf AdjRhs([d1,d2,d3,dp],[v1,v2,v3,q])=int3d(Th,qforder=5)(4.*mu*HF(phi)*EE(u1,u2,u3,v1,v2,v3));
+real[int] bd=Boundary(0,Xh,tgv=-1), cv=Mean(0,Xh), rhs(Xh.ndof);
+real[int] meanAll=cv;
+// A point pressure gauge avoids a dense mean-constraint row in 3D.
+// With compatible boundary flux, the omitted constant-pressure equation
+// is redundant. After solving, pressure is shifted to zero mean.
+int pressurePin=-1;
+for(int k=0;k<cv.n;k++) if(cv[k]>0. && pressurePin<0) pressurePin=k;
+cv=0.;cv[pressurePin]=1.;
+real[int] rhsAug(Xh.ndof+1), solAug(Xh.ndof+1), zero(1), gauge(1);
+zero=0.; matrix AA;
+real residual=0.;
+macro StateSolve {
+ matrix A0=Full(Xh,Xh), A=Fixed(Xh,Xh,tgv=-2);
+ rhs=A0*d1[]; rhs=-rhs;
+ for(int k=0;k<rhs.n;k++) if(bd[k]>.5) rhs[k]=0.;
+ AA=[[A,cv],[cv',0.]];
+ rhsAug=[rhs,zero]; set(AA,solver=sparsesolver);
+ solAug=AA^-1*rhsAug;
+ real[int] rr=AA*solAug; rr-=rhsAug;
+ residual=rr.l2/max(1.,rhsAug.l2);
+ [u1[],gauge]=solAug; u1[]+=d1[];
+ real pm=int3d(Th)(p);
+ for(int k=0;k<meanAll.n;k++) if(meanAll[k]>0.) u1[][k]-=pm;
+ J=int3d(Th,qforder=5)(2.*mu*HF(phi)*EE(u1,u2,u3,u1,u2,u3));
+} //
+// Exact derivative of regularized n=grad(phi)/sqrt(|grad(phi)|^2+zeta^2).
+macro GD(h) (NX(phi)*dx(h)+NY(phi)*dy(h)+NZ(phi)*dz(h)) //
+macro MX(h) ((dx(h)-NX(phi)*GD(h))/GG(phi)) //
+macro MY(h) ((dy(h)-NY(phi)*GD(h))/GG(phi)) //
+macro MZ(h) ((dz(h)-NZ(phi)*GD(h))/GG(phi)) //
+macro MD(h,a,b,c) (MX(h)*a+MY(h)*b+MZ(h)*c) //
+macro DPX(h,a,b,c) (-MX(h)*ND(phi,a,b,c)-NX(phi)*MD(h,a,b,c)) //
+macro DPY(h,a,b,c) (-MY(h)*ND(phi,a,b,c)-NY(phi)*MD(h,a,b,c)) //
+macro DPZ(h,a,b,c) (-MZ(h)*ND(phi,a,b,c)-NZ(phi)*MD(h,a,b,c)) //
+macro TUY(h) (PX(phi,u1,u2,u3)*PX(phi,y1,y2,y3)+PY(phi,u1,u2,u3)*PY(phi,y1,y2,y3)+PZ(phi,u1,u2,u3)*PZ(phi,y1,y2,y3)) //
+macro DPROJ(h) (DPX(h,u1,u2,u3)*PX(phi,y1,y2,y3)+DPY(h,u1,u2,u3)*PY(phi,y1,y2,y3)+DPZ(h,u1,u2,u3)*PZ(phi,y1,y2,y3)+PX(phi,u1,u2,u3)*DPX(h,y1,y2,y3)+PY(phi,u1,u2,u3)*DPY(h,y1,y2,y3)+PZ(phi,u1,u2,u3)*DPZ(h,y1,y2,y3)) //
+macro DJ(h) ((1.-eta)*DD(phi)*h*(-2.*mu*EE(u1,u2,u3,u1,u2,u3)+2.*mu*EE(u1,u2,u3,y1,y2,y3)-(mu/Kperm)*(u1*y1+u2*y2+u3*y3))-(alpha*mu/sqrt(Kperm))*((DDP(phi)*h*GG(phi)+DD(phi)*GD(h))*TUY(h)+DD(phi)*GG(phi)*DPROJ(h))) //
+StateSolve;
+real baseJ=J;
+rhs=AdjRhs(0,Xh);
+for(int k=0;k<rhs.n;k++) if(bd[k]>.5) rhs[k]=0.;
+rhsAug=[rhs,zero];
+solAug=AA^-1*rhsAug;
+[y1[],gauge]=solAug;
+hh=sin(pi*x)*sin(pi*y)*sin(pi*z)*(1.+.3*cos(2.*pi*y));
+real deriv=int3d(Th,qforder=5)(DJ(hh)), previous=-1.;
+ofstream tf(tag+".txt");
+tf.precision(16);
+tf<<"s J1plus R0_J1 R1_J1 rate1_J1"<<endl;
+for(int k=0;k<8;k++) {
+ real s=.004*pow(.5,k);
+ phi=phiBase+s*hh;
+ StateSolve;
+ real R0=abs(J-baseJ), R1=abs(J-baseJ-s*deriv);
+ real rate=(previous>0.)?log(previous/R1)/log(2.): -1.;
+ tf<<s<<" "<<J<<" "<<R0<<" "<<R1<<" "<<rate<<endl;
+ cout<<"s="<<s<<" R1="<<R1<<" order="<<rate<<endl;
+ previous=R1;
+}
+ofstream info(tag+"_summary.txt");
+info.precision(16);
+info<<"Omega=(0,1)^3; one inlet and two outlets; procedural seven-sphere base field."<<endl;
+info<<"N="<<N<<" nv="<<Th.nv<<" nt="<<Th.nt<<" ndof="<<Xh.ndof<<endl;
+info<<"mu="<<mu<<" K="<<Kperm<<" alpha="<<alpha<<" epsilon="<<eps
+    <<" eta="<<eta<<" zeta="<<zeta<<" qforder=5"<<endl;
+info<<"inletFlux="<<Qin<<" outletAFlux="<<0.5*Qin<<" outletBFlux="<<0.5*Qin<<endl;
+info<<"baseJ="<<baseJ<<" derivative="<<deriv<<" linearResidual="<<residual<<endl;
+cout<<"Wrote "<<tag<<".txt and "<<tag<<"_summary.txt"<<endl;

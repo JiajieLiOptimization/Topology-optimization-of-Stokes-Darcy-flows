@@ -1,0 +1,177 @@
+// Topology optimization of Stokes-Darcy flows
+// Section 5.1.2: Effect of permeability on pressure-driven seepage
+// Purpose: Compare outlet flux and flow fields at three permeabilities.
+
+include "getARGV.idp"
+load "MUMPS_seq"
+verbosity=0;
+DefaultSolver=getARGV("-solver","MUMPS");
+
+real mu=1.0;
+real alphaBJS=1.0;
+real pIn=1.0;
+real pOut=0.0;
+real eta=1.0e-8;
+real epsRatio=0.75;
+real zeta=1.0e-8;
+real interfaceAmp=0.10;
+real interfaceWave=4.0*pi;
+int nSide=getARGV("-N",160);
+string outputTag=getARGV("-tag","state_solver_permeability");
+int writeFields=getARGV("-writeFields",1);
+int firstCase=getARGV("-firstCase",0);
+int lastCase=getARGV("-lastCase",2);
+int quadratureOrder=getARGV("-qorder",8);
+real h=1.0/nSide;
+real eps=epsRatio*h;
+
+real[int] permeability=[1.0,1.0e-2,1.0e-4];
+
+macro Heav(s,e) ((s)<=-(e)?0.0:((s)>=(e)?1.0:0.5*(1.0+(s)/(e)+sin(pi*(s)/(e))/pi)))//
+macro Delta(s,e) (abs(s)>=(e)?0.0:0.5/(e)*(1.0+cos(pi*(s)/(e))))//
+macro EE(a,b,c,d) (dx(a)*dx(c)+dy(b)*dy(d)+0.5*(dy(a)+dx(b))*(dy(c)+dx(d)))//
+macro GH(l) (sqrt(dx(l)^2+dy(l)^2+zeta^2))//
+macro NXH(l) (dx(l)/GH(l))//
+macro NYH(l) (dy(l)/GH(l))//
+macro HPH(l) (eta+(1.0-eta)*Heav(l,eps))//
+macro HFH(l) (eta+(1.0-eta)*(1.0-Heav(l,eps)))//
+macro DH(l) (Delta(l,eps))//
+macro PT11H(l) (1.0-NXH(l)^2)//
+macro PT12H(l) (-NXH(l)*NYH(l))//
+macro PT22H(l) (1.0-NYH(l)^2)//
+
+func Phi=x-0.5-interfaceAmp*sin(interfaceWave*y);
+func Phix=1.0;
+func Phiy=-interfaceAmp*interfaceWave*cos(interfaceWave*y);
+func GExact=sqrt(Phix^2+Phiy^2+zeta^2);
+func NxExact=Phix/GExact;
+func NyExact=Phiy/GExact;
+
+if(firstCase<0 || lastCase>=permeability.n || firstCase>lastCase){
+ cout << "Invalid case range." << endl;
+ exit(1);
+}
+
+ofstream csv(outputTag+".csv");
+csv.precision(16);
+csv << "K,N,nv,nt,ndof,h,hmax,epsilon,eps_over_h,eta,zeta,qorder,"
+    << "Qin,Qinterface,Qout,Qout_normalized,boundary_flux_defect,"
+    << "interface_flux_mismatch,Jfluid,"
+    << "Ddarcy,Dbjs,boundary_power,algebraic_energy_defect,"
+    << "pressure_min_vertex,pressure_max_vertex" << endl;
+
+real qReference=-1.0;
+
+for(int icase=firstCase;icase<=lastCase;icase++){
+ real Kperm=permeability[icase];
+ mesh Th=square(nSide,nSide,flags=1);
+ real hMax=Th.hmax;
+ fespace Xh(Th,[P1b,P1b,P1]);
+ Xh [u1,u2,p],[v1,v2,q];
+ fespace Wh(Th,P1);
+ Wh phi=Phi;
+
+ // sigma*n=-p_in*n at x=0 and sigma*n=-p_out*n at x=1;
+ // u=0 at y=0,1.  No body force is applied.
+ solve Flow([u1,u2,p],[v1,v2,q],solver=sparsesolver)=
+   int2d(Th,qforder=quadratureOrder)(
+       2.0*mu*HFH(phi)*EE(u1,u2,v1,v2)
+      +(mu/Kperm)*HPH(phi)*(u1*v1+u2*v2)
+      -p*(dx(v1)+dy(v2))-q*(dx(u1)+dy(u2)))
+  +int2d(Th,qforder=quadratureOrder)(
+      (alphaBJS*mu/sqrt(Kperm))*DH(phi)*GH(phi)
+      *((PT11H(phi)*u1+PT12H(phi)*u2)
+        *(PT11H(phi)*v1+PT12H(phi)*v2)
+       +(PT12H(phi)*u1+PT22H(phi)*u2)
+        *(PT12H(phi)*v1+PT22H(phi)*v2)))
+  -int1d(Th,4,qforder=quadratureOrder)(pIn*v1)
+  +int1d(Th,2,qforder=quadratureOrder)(pOut*v1)
+  +on(1,3,u1=0.0,u2=0.0);
+
+ // All fluxes are oriented from left to right.
+ real Qin=int1d(Th,4,qforder=quadratureOrder)(u1);
+ real Qinterface=int1d(Th,levelset=Phi,qforder=quadratureOrder)(
+                      u1*NxExact+u2*NyExact);
+ real Qout=int1d(Th,2,qforder=quadratureOrder)(u1);
+ if(icase==firstCase) qReference=Qout;
+ real qNormalized=Qout/qReference;
+ real boundaryFluxDefect=abs(Qin-Qout)/max(abs(Qin),1.0e-14);
+ // The MINI velocity is not H(div)-conforming; this cut-flux mismatch is
+ // therefore an approximation diagnostic, distinct from global mass balance.
+ real interfaceFluxMismatch=max(abs(Qin-Qinterface),abs(Qinterface-Qout))
+                           /max(abs(Qin),1.0e-14);
+
+ // Audit-only diagnostics.
+ real Jfluid=int2d(Th,qforder=quadratureOrder)(
+                   2.0*mu*HFH(phi)*EE(u1,u2,u1,u2));
+ real Ddarcy=int2d(Th,qforder=quadratureOrder)(
+                   (mu/Kperm)*HPH(phi)*(u1^2+u2^2));
+ real Dbjs=int2d(Th,qforder=quadratureOrder)(
+       (alphaBJS*mu/sqrt(Kperm))*DH(phi)*GH(phi)
+       *((PT11H(phi)*u1+PT12H(phi)*u2)^2
+        +(PT12H(phi)*u1+PT22H(phi)*u2)^2));
+ real boundaryPower=pIn*Qin-pOut*Qout;
+ real algebraicDefect=abs(boundaryPower-(Jfluid+Ddarcy+Dbjs))
+                     /max(abs(boundaryPower),1.0e-14);
+ real pMin=p[].min;
+ real pMax=p[].max;
+
+ csv << Kperm << "," << nSide << "," << Th.nv << "," << Th.nt
+     << "," << Xh.ndof << "," << h << "," << hMax << "," << eps
+     << "," << epsRatio << "," << eta << "," << zeta
+     << "," << quadratureOrder
+     << "," << Qin << "," << Qinterface << "," << Qout
+     << "," << qNormalized << "," << boundaryFluxDefect
+     << "," << interfaceFluxMismatch << "," << Jfluid
+     << "," << Ddarcy << "," << Dbjs
+     << "," << boundaryPower << "," << algebraicDefect
+     << "," << pMin << "," << pMax << endl;
+
+ cout << "K=" << Kperm << " N=" << nSide
+      << " Qout=" << Qout << " Q/Qref=" << qNormalized
+      << " Eboundary=" << boundaryFluxDefect
+      << " Einterface=" << interfaceFluxMismatch
+      << " Ealg=" << algebraicDefect << endl;
+
+ if(writeFields){
+  string fieldName;
+  if(icase==0) fieldName=outputTag+"_K1_N"+nSide+".dat";
+  if(icase==1) fieldName=outputTag+"_K1e-2_N"+nSide+".dat";
+  if(icase==2) fieldName=outputTag+"_K1e-4_N"+nSide+".dat";
+  ofstream tec(fieldName);
+  tec.precision(16);
+  tec << "TITLE=\"Pressure-driven regularized Stokes-Darcy seepage\"" << endl;
+  tec << "VARIABLES=\"X\",\"Y\",\"U\",\"V\","
+      << "\"VelocityMagnitude\",\"Pressure\",\"Phi\","
+      << "\"Hf\",\"Hp\",\"Delta\"" << endl;
+  int nPlot=240;
+  tec << "ZONE T=\"K=" << Kperm << ", N=" << nSide
+      << "\", I=" << nPlot+1 << ", J=" << nPlot+1
+      << ", DATAPACKING=POINT" << endl;
+  fespace Vplot(Th,P1);
+  Vplot Hfplot=HFH(phi),Hpplot=HPH(phi);
+  for(int jy=0;jy<=nPlot;jy++){
+   real yy=jy/(1.0*nPlot);
+   for(int ix=0;ix<=nPlot;ix++){
+    real xx=ix/(1.0*nPlot);
+    real uu=u1(xx,yy),vv=u2(xx,yy);
+    tec << xx << " " << yy << " " << uu << " " << vv << " "
+        << sqrt(uu^2+vv^2) << " " << p(xx,yy) << " "
+        << Phi(xx,yy) << " " << Hfplot(xx,yy) << " " << Hpplot(xx,yy)
+        << " " << Delta(Phi(xx,yy),eps) << endl;
+   }
+  }
+  // A second ordered zone stores the exact interface for direct overlay in
+  // Tecplot.  Unused variables are set to zero.
+  tec << "ZONE T=\"Interface\", I=401, J=1, DATAPACKING=POINT" << endl;
+  for(int j=0;j<=400;j++){
+   real yy=j/400.0;
+   real xx=0.5+interfaceAmp*sin(interfaceWave*yy);
+   tec << xx << " " << yy << " 0 0 0 0 0 0 0 0" << endl;
+  }
+ }
+}
+
+cout << "Wrote " << outputTag << ".csv";
+if(writeFields) cout << " and Tecplot data";
+cout << "." << endl;
